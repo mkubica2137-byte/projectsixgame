@@ -2422,7 +2422,6 @@ function sndInit() {
   startLoopWav('plane_wind', 0);
 }
 window.sndInit = sndInit;
-window.startLoopWav = startLoopWav;
 
 function resolveWavUrl(name) {
   const custom = (window.VH_AUDIO && window.VH_AUDIO.sfx && window.VH_AUDIO.sfx[name]) || WAV_FILES[name];
@@ -3117,6 +3116,7 @@ async function startLoopWav(key, initialGain = 0) {
   PL_WAV[key] = { src, gain };
   return PL_WAV[key];
 }
+window.startLoopWav = startLoopWav;
 
 function sndStep() {
   const ctx = window.AU && AU.ctx;
