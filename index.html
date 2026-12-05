@@ -2421,6 +2421,8 @@ function sndInit() {
   startLoopWav('plane_engine', 0);
   startLoopWav('plane_wind', 0);
 }
+window.sndInit = sndInit;
+window.startLoopWav = startLoopWav;
 
 function resolveWavUrl(name) {
   const custom = (window.VH_AUDIO && window.VH_AUDIO.sfx && window.VH_AUDIO.sfx[name]) || WAV_FILES[name];
