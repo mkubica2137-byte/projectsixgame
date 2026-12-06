@@ -4000,5 +4000,3229 @@ G(()=>{setInterval(()=>G(()=>{faceScan();lodTick();}),700);setInterval(()=>G(aiT
 })();
 
 </script>
+
+<script>
+/* ===== PROJECT SIX: LEVEL MANAGER, NEW-MAP AIR TRAFFIC, LODs, FACE FIX, REFLECTIONS, GI, PERF AO & RADAR ===== */
+(function () {
+  'use strict';
+
+  const PI = Math.PI;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // Track active level ('old' | 'new')
+  const LVL = {
+    current: 'old',
+    oldGroup: null,
+    oldColliders: [],
+    newColliders: [],
+    newPlanes: [],
+    giBounceLight: null,
+    pmrem: null,
+    envTarget: null,
+    envCooldown: 0,
+    aoTimer: 0
+  };
+
+  /* ------------------------------------------------------------------
+   * 1. LEVEL LOADING SYSTEM (Swap Old Map <-> New Map cleanly)
+   * ------------------------------------------------------------------ */
+  function captureOldMapEntities() {
+    if (LVL.oldGroup) return;
+    LVL.oldColliders = colliders.slice();
+
+    const g = new THREE.Group();
+    g.name = 'OldMapLevelGroup';
+    g.userData.v9keep = true;
+
+    const keepSet = new Set([
+      camera,
+      sunLight,
+      hemiLight,
+      waterMesh,
+      typeof playerChar !== 'undefined' ? playerChar.mesh : null,
+      ...(typeof vehicles !== 'undefined' ? vehicles.map(v => v.mesh) : []),
+      ...(typeof npcs !== 'undefined' ? npcs.map(n => n.mesh) : [])
+    ].filter(Boolean));
+
+    const toMove = [];
+    scene.traverse(obj => {
+      if (obj.parent === scene && !keepSet.has(obj) && !obj.userData.v9keep && !obj.isLight && !obj.isPoints) {
+        toMove.push(obj);
+      }
+    });
+
+    for (const obj of toMove) {
+      scene.remove(obj);
+      g.add(obj);
+    }
+
+    scene.add(g);
+    LVL.oldGroup = g;
+  }
+
+  function setLevelColliders(list) {
+    colliders.length = 0;
+    for (const c of list) colliders.push(c);
+  }
+
+  function loadLevel(mode) {
+    const targetMode = mode === 'new' ? 'new' : 'old';
+    captureOldMapEntities();
+
+    if (targetMode === 'new') {
+      if (typeof buildNew === 'function') buildNew();
+      if (typeof NW !== 'undefined') {
+        NW.on = true;
+        if (NW.g) NW.g.visible = true;
+      }
+      if (LVL.oldGroup) LVL.oldGroup.visible = false;
+
+      // Hide old-map world planes/heli/yachts/billboards moved into oldGroup or scene
+      if (Array.isArray(window.planes)) {
+        window.planes.forEach(p => { if (p && p.m) p.m.visible = false; });
+      }
+      ensureNewMapAirTraffic();
+      setLevelColliders(LVL.newColliders);
+
+      const x = (NW.x || 40000) + 0;
+      const z = (NW.z || 0) + 765;
+      const y = getTerrainHeight(x, z) + 1.2;
+      const ent = gameState.inVehicle || playerChar;
+      if (ent) {
+        ent.pos.set(x, y, z);
+        if (ent.vel) ent.vel.set(0, 0, 0);
+        if (typeof ent.speed === 'number') ent.speed = 0;
+        if (ent.mesh) ent.mesh.position.copy(ent.pos);
+      }
+      LVL.current = 'new';
+      if (typeof showToast === 'function') showToast('LOADED LEVEL: LEONIDA REPUBLIC');
+    } else {
+      if (typeof NW !== 'undefined') {
+        NW.on = false;
+        if (NW.g) NW.g.visible = false;
+      }
+      if (LVL.oldGroup) LVL.oldGroup.visible = true;
+      if (Array.isArray(window.planes)) {
+        window.planes.forEach(p => { if (p && p.m) p.m.visible = true; });
+      }
+      LVL.newPlanes.forEach(p => { if (p.mesh) p.mesh.visible = false; });
+      setLevelColliders(LVL.oldColliders);
+
+      const ent = gameState.inVehicle || playerChar;
+      if (ent) {
+        const y = getTerrainHeight(0, 22) + 1.2;
+        ent.pos.set(0, y, 22);
+        if (ent.vel) ent.vel.set(0, 0, 0);
+        if (typeof ent.speed === 'number') ent.speed = 0;
+        if (ent.mesh) ent.mesh.position.copy(ent.pos);
+      }
+      LVL.current = 'old';
+      if (typeof showToast === 'function') showToast('LOADED LEVEL: LEONIDA ARCHIPELAGO');
+    }
+
+    LVL.envCooldown = 0.05;
+  }
+
+  // Partition newly registered colliders into LVL.newColliders when NW.on is active
+  const _origRegisterCollider = typeof registerCollider === 'function' ? registerCollider : null;
+  if (_origRegisterCollider) {
+    window.registerCollider = function (wx, wz, width, depth, height) {
+      const entry = {
+        minX: wx - width / 2,
+        maxX: wx + width / 2,
+        minZ: wz - depth / 2,
+        maxZ: wz + depth / 2,
+        height
+      };
+      if (typeof NW !== 'undefined' && NW.on) {
+        LVL.newColliders.push(entry);
+      } else {
+        LVL.oldColliders.push(entry);
+      }
+      colliders.push(entry);
+    };
+  }
+
+  /* ------------------------------------------------------------------
+   * 2. FLYING PLANES & AIR TRAFFIC IN THE NEW MAP
+   * ------------------------------------------------------------------ */
+  function createNewMapAirliner(colorHex) {
+    const g = new THREE.Group();
+    g.userData.v9keep = true;
+
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.25 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.4, metalness: 0.3 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5, metalness: 0.5 });
+
+    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, 36, 16).rotateX(PI / 2), bodyMat);
+    fuselage.position.y = 4.5;
+    fuselage.castShadow = true;
+    g.add(fuselage);
+
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(3.2, 16, 12), bodyMat);
+    nose.scale.z = 1.6;
+    nose.position.set(0, 4.5, 18);
+    g.add(nose);
+
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(38, 0.55, 7.5), bodyMat);
+    wing.position.set(0, 4.0, 1.5);
+    wing.castShadow = true;
+    g.add(wing);
+
+    const tailFin = new THREE.Mesh(new THREE.BoxGeometry(0.65, 9.5, 8.5), trimMat);
+    tailFin.position.set(0, 10.2, -16.5);
+    g.add(tailFin);
+
+    const hStab = new THREE.Mesh(new THREE.BoxGeometry(14, 0.4, 4.2), bodyMat);
+    hStab.position.set(0, 5.6, -17.5);
+    g.add(hStab);
+
+    for (const side of [-1, 1]) {
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.3, 5.2, 12).rotateX(PI / 2), darkMat);
+      pod.position.set(side * 9.5, 2.5, 4.5);
+      g.add(pod);
+    }
+
+    const beacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.45, 8, 8),
+      new THREE.MeshBasicMaterial({ color: 0xff2a85 })
+    );
+    beacon.position.set(0, 14.8, -16.5);
+    g.add(beacon);
+    g.userData.beacon = beacon;
+
+    return g;
+  }
+
+  function ensureNewMapAirTraffic() {
+    if (LVL.newPlanes.length > 0 || typeof NW === 'undefined' || !NW.g) return;
+
+    const palette = [0xff2a85, 0x00f5d4, 0xfee440, 0x38bdf8];
+    for (let i = 0; i < 4; i++) {
+      const mesh = createNewMapAirliner(palette[i % palette.length]);
+      mesh.rotation.order = 'YXZ';
+      NW.g.add(mesh);
+      LVL.newPlanes.push({
+        mesh,
+        angle: (i / 4) * PI * 2,
+        radius: 1350 + i * 320,
+        altitude: 155 + i * 55,
+        speed: 0.042 + i * 0.006,
+        phase: i * 1.7
+      });
+    }
+  }
+
+  function updateNewMapAirTraffic(dt, elapsed) {
+    if (LVL.current !== 'new' || !LVL.newPlanes.length) return;
+    for (const p of LVL.newPlanes) {
+      p.mesh.visible = true;
+      p.angle += p.speed * dt;
+      // Orbit around the republic's central corridor (-1700..1650, 250..900)
+      const cx = -150;
+      const cz = 650;
+      const x = cx + Math.cos(p.angle) * p.radius;
+      const z = cz + Math.sin(p.angle) * (p.radius * 0.78);
+      const y = p.altitude + Math.sin(elapsed * 0.8 + p.phase) * 14;
+
+      const heading = Math.atan2(-Math.sin(p.angle) * p.radius, Math.cos(p.angle) * (p.radius * 0.78));
+      p.mesh.position.set(x, y, z);
+      p.mesh.rotation.set(-0.03, heading, 0.24);
+
+      if (p.mesh.userData.beacon) {
+        p.mesh.userData.beacon.visible = Math.sin(elapsed * 12 + p.phase) > 0;
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 3. LODs FOR EVERYTHING (Props, Trees, Buildings, Vehicles, Peds)
+   * ------------------------------------------------------------------ */
+  const lodEntries = [];
+
+  function registerAutoLOD(obj, maxDrawDist = 1400) {
+    if (!obj || obj.isLOD || obj._autoLodRegistered) return;
+    obj._autoLodRegistered = true;
+
+    const box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(2, box.getBoundingSphere(new THREE.Sphere()).radius);
+
+    lodEntries.push({
+      obj,
+      center,
+      radius,
+      midDist: Math.max(120, radius * 14),
+      farDist: maxDrawDist
+    });
+  }
+
+  function scanSceneForLODs() {
+    const protectedObjs = new Set([
+      camera,
+      sunLight,
+      hemiLight,
+      waterMesh,
+      typeof playerChar !== 'undefined' ? playerChar.mesh : null,
+      ...(typeof vehicles !== 'undefined' ? vehicles.map(v => v.mesh) : []),
+      ...(typeof npcs !== 'undefined' ? npcs.map(n => n.mesh) : []),
+      ...(typeof planes !== 'undefined' ? planes.map(p => p.m) : [])
+    ].filter(Boolean));
+
+    scene.traverse(obj => {
+      if (protectedObjs.has(obj) || obj.isLight || obj.isPoints || obj.isInstancedMesh) return;
+      if (obj.parent === scene && obj.isGroup && obj.children.length >= 2) {
+        registerAutoLOD(obj, LVL.current === 'new' ? 2200 : 1200);
+      }
+    });
+  }
+
+  function applyLODs() {
+    if (!camera) return;
+    const camPos = camera.position;
+    const drawScale = (window.V9_DRAW || 1200) / 1200;
+
+    for (let i = 0; i < lodEntries.length; i++) {
+      const e = lodEntries[i];
+      if (!e.obj.parent) continue;
+      // Keep inactive level hidden
+      if (LVL.current === 'old' && typeof NW !== 'undefined' && NW.g && NW.g.visible && NW.g.getObjectById(e.obj.id)) {
+        e.obj.visible = false;
+        continue;
+      }
+
+      const d = camPos.distanceTo(e.center) - e.radius;
+      const far = e.farDist * drawScale;
+
+      if (d > far) {
+        e.obj.visible = false;
+        continue;
+      }
+
+      e.obj.visible = true;
+      const isNear = d < e.midDist;
+      for (let c = 0; c < e.obj.children.length; c++) {
+        const child = e.obj.children[c];
+        // Hide fine spires/arms/lanterns past midDist
+        if (!isNear && c >= 2) {
+          child.visible = false;
+        } else {
+          child.visible = true;
+        }
+        if (child.isMesh) {
+          child.castShadow = isNear && d < 260;
+        }
+      }
+    }
+
+    // Vehicle & NPC LOD tiers
+    if (Array.isArray(vehicles)) {
+      for (const v of vehicles) {
+        if (!v || !v.mesh) continue;
+        if (v === gameState.inVehicle) {
+          v.mesh.visible = true;
+          continue;
+        }
+        const d = camPos.distanceTo(v.mesh.position);
+        v.mesh.visible = d < 950;
+        if (v.detail) v.detail.visible = d < 150;
+      }
+    }
+
+    if (Array.isArray(npcs)) {
+      for (const n of npcs) {
+        if (!n || !n.mesh || n.alive === false) continue;
+        const d = camPos.distanceTo(n.mesh.position);
+        n.mesh.visible = d < 280;
+        const face = n.mesh.getObjectByName && n.mesh.getObjectByName('face');
+        if (face) face.visible = d < 42;
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 4. FIX FACE OFFSET ON HEADS
+   * ------------------------------------------------------------------ */
+  function fixFaceAttachment(headObj) {
+    if (!headObj) return;
+    headObj.updateWorldMatrix(true, true);
+
+    // Measure head geometry bounds in head's own local coordinate space
+    const box = new THREE.Box3();
+    const tmpBox = new THREE.Box3();
+    headObj.traverse(child => {
+      if (child.isMesh && child.name !== 'face' && child.geometry) {
+        child.geometry.computeBoundingBox();
+        if (child.geometry.boundingBox) {
+          tmpBox.copy(child.geometry.boundingBox).applyMatrix4(child.matrix);
+          box.union(tmpBox);
+        }
+      }
+    });
+
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    if (!box.isEmpty()) {
+      box.getSize(size);
+      box.getCenter(center);
+    } else {
+      size.set(0.24, 0.26, 0.24);
+      center.set(0, 0.04, 0);
+    }
+
+    const existing = headObj.getObjectByName('face');
+    if (existing) headObj.remove(existing);
+
+    const faceGroup = new THREE.Group();
+    faceGroup.name = 'face';
+
+    const frontZ = center.z + size.z * 0.5;
+    const eyeY = center.y + size.y * 0.08;
+    const eyeSpreadX = size.x * 0.22;
+    const eyeR = Math.max(0.015, Math.min(size.x, size.y) * 0.085);
+
+    const whiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const pupilMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
+    const browMat = new THREE.MeshBasicMaterial({ color: 0x2a1b12 });
+    const noseMat = new THREE.MeshBasicMaterial({ color: 0xc58c6a });
+    const mouthMat = new THREE.MeshBasicMaterial({ color: 0x8b2c2c });
+
+    for (const side of [-1, 1]) {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(eyeR, 10, 8), whiteMat);
+      eye.scale.set(1, 1, 0.45);
+      eye.position.set(side * eyeSpreadX, eyeY, frontZ + eyeR * 0.25);
+      faceGroup.add(eye);
+
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(eyeR * 0.55, 8, 6), pupilMat);
+      pupil.scale.set(1, 1, 0.5);
+      pupil.position.set(side * eyeSpreadX, eyeY, frontZ + eyeR * 0.65);
+      faceGroup.add(pupil);
+
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(eyeR * 2.1, eyeR * 0.35, eyeR * 0.45), browMat);
+      brow.position.set(side * eyeSpreadX, eyeY + eyeR * 1.35, frontZ + eyeR * 0.3);
+      brow.rotation.z = -side * 0.12;
+      faceGroup.add(brow);
+    }
+
+    const nose = new THREE.Mesh(new THREE.BoxGeometry(eyeR * 0.9, eyeR * 1.4, eyeR * 1.1), noseMat);
+    nose.position.set(center.x, center.y - size.y * 0.05, frontZ + eyeR * 0.55);
+    faceGroup.add(nose);
+
+    const mouth = new THREE.Mesh(new THREE.BoxGeometry(eyeR * 2.4, eyeR * 0.42, eyeR * 0.4), mouthMat);
+    mouth.position.set(center.x, center.y - size.y * 0.24, frontZ + eyeR * 0.3);
+    faceGroup.add(mouth);
+
+    headObj.add(faceGroup);
+  }
+
+  function repairAllFaces() {
+    const chars = [typeof playerChar !== 'undefined' ? playerChar : null, ...(typeof npcs !== 'undefined' ? npcs : [])].filter(Boolean);
+    for (const c of chars) {
+      if (!c || !c.mesh) continue;
+      let head = (c.J && c.J.head) || c.head || null;
+      if (!head) {
+        c.mesh.traverse(o => {
+          if (!head && o.name === 'face' && o.parent) head = o.parent;
+        });
+      }
+      if (head) fixFaceAttachment(head);
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 5. REFLECTIONS + 6. GLOBAL ILLUMINATION + 7. PERFORMANCE AO
+   * ------------------------------------------------------------------ */
+  function initLightingAndReflections() {
+    if (!renderer) return;
+    if (!LVL.pmrem) LVL.pmrem = new THREE.PMREMGenerator(renderer);
+
+    if (!LVL.giBounceLight) {
+      // Simulated GI bounce light from ground/water/buildings up onto undersides & shadowed sides
+      LVL.giBounceLight = new THREE.DirectionalLight(0x7dd3fc, 0.42);
+      LVL.giBounceLight.position.set(-140, -60, 120);
+      scene.add(LVL.giBounceLight);
+    }
+
+    refreshEnvironmentReflections();
+  }
+
+  function refreshEnvironmentReflections() {
+    if (!renderer || !LVL.pmrem) return;
+    const envScene = new THREE.Scene();
+    const topCol = timeOfDay === 1 ? 0x0b0720 : (timeOfDay === 2 ? 0x38bdf8 : 0xff7e5f);
+    const botCol = LVL.current === 'new' ? 0x2d6a4f : 0x0077b6;
+
+    const domeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uTop: { value: new THREE.Color(topCol) },
+        uBot: { value: new THREE.Color(botCol) }
+      },
+      vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+      fragmentShader: 'varying vec3 vP; uniform vec3 uTop; uniform vec3 uBot; void main(){ float t = clamp(normalize(vP).y * 0.5 + 0.5, 0.0, 1.0); gl_FragColor = vec4(mix(uBot, uTop, smoothstep(0.25, 0.85, t)), 1.0); }'
+    });
+    envScene.add(new THREE.Mesh(new THREE.SphereGeometry(80, 20, 12), domeMat));
+
+    const nextTarget = LVL.pmrem.fromScene(envScene, 0.04, 0.1, 200);
+    if (LVL.envTarget) LVL.envTarget.dispose();
+    LVL.envTarget = nextTarget;
+    scene.environment = nextTarget.texture;
+
+    scene.traverse(obj => {
+      if (!obj.isMesh || !obj.material) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m.isMeshStandardMaterial || m.isMeshPhysicalMaterial) {
+          if (obj === waterMesh) {
+            m.envMapIntensity = 1.65;
+            m.roughness = Math.min(m.roughness || 0.15, 0.15);
+          } else if (m.metalness > 0.4 || m.isMeshPhysicalMaterial) {
+            m.envMapIntensity = 1.35;
+          } else {
+            m.envMapIntensity = 0.55;
+          }
+        }
+      }
+    });
+  }
+
+  function updateGlobalIlluminationAndAO(dt) {
+    const p = typeof playerEntity !== 'undefined' && playerEntity.getPosition ? playerEntity.getPosition() : new THREE.Vector3();
+
+    // Global Illumination: tint sky/ground hemisphere + bounce light by active level & time of day
+    if (hemiLight) {
+      if (timeOfDay === 1) {
+        hemiLight.color.setHex(0x6366f1);
+        hemiLight.groundColor.setHex(0x1e1b4b);
+        hemiLight.intensity = 0.65;
+      } else if (timeOfDay === 2) {
+        hemiLight.color.setHex(0xbae6fd);
+        hemiLight.groundColor.setHex(LVL.current === 'new' ? 0x4d7c0f : 0x0284c7);
+        hemiLight.intensity = 1.15;
+      } else {
+        hemiLight.color.setHex(0xffb4a2);
+        hemiLight.groundColor.setHex(LVL.current === 'new' ? 0x3f6212 : 0x0369a1);
+        hemiLight.intensity = 0.95;
+      }
+    }
+
+    if (LVL.giBounceLight) {
+      LVL.giBounceLight.position.set(p.x - 120, -45, p.z + 110);
+      LVL.giBounceLight.target.position.copy(p);
+      LVL.giBounceLight.target.updateMatrixWorld();
+      LVL.giBounceLight.color.setHex(LVL.current === 'new' ? 0x86efac : 0x67e8f9);
+      LVL.giBounceLight.intensity = timeOfDay === 1 ? 0.22 : 0.45;
+    }
+
+    LVL.envCooldown -= dt;
+    if (LVL.envCooldown <= 0) {
+      LVL.envCooldown = 8.0;
+      refreshEnvironmentReflections();
+    }
+
+    // Performance-friendly Ambient Occlusion (throttled & auto-scaled if frame time drops)
+    LVL.aoTimer -= dt;
+    if (LVL.aoTimer <= 0) {
+      LVL.aoTimer = 0.35;
+      const aoEnabled = !!(window.VH_S ? window.VH_S.ao : true);
+      const lowPerf = dt > 0.028; // >35ms frame (~<35 FPS)
+
+      if (typeof ssao !== 'undefined' && ssao) {
+        ssao.enabled = aoEnabled && !lowPerf;
+        if (ssao.enabled) {
+          ssao.kernelRadius = 1.1; // lighter sampling radius for better GPU performance
+        }
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 8. RADAR PER LEVEL (Old Map Radar vs. New Map Radar)
+   * ------------------------------------------------------------------ */
+  function drawNewMapRadar(p, heading) {
+    if (!radarCanvas || !radarCtx) return;
+    const w = radarCanvas.width;
+    const h = radarCanvas.height;
+    const cx = w / 2;
+    const cy = h / 2;
+    const scale = 0.042; // suited for 6.6 km Republic scale
+    const lx = p.x - (NW.x || 40000);
+    const lz = p.z - (NW.z || 0);
+
+    radarCtx.fillStyle = '#06243b';
+    radarCtx.fillRect(0, 0, w, h);
+
+    radarCtx.save();
+    radarCtx.translate(cx, cy);
+    radarCtx.rotate(heading);
+
+    // Republic landmass
+    radarCtx.fillStyle = '#24593a';
+    radarCtx.beginPath();
+    radarCtx.arc(-lx * scale, -lz * scale, 2650 * scale, 0, PI * 2);
+    radarCtx.fill();
+
+    // City & Airport zones
+    radarCtx.fillStyle = '#475569';
+    radarCtx.beginPath();
+    radarCtx.arc((0 - lx) * scale, (700 - lz) * scale, 760 * scale, 0, PI * 2);
+    radarCtx.fill();
+
+    radarCtx.fillStyle = '#94a3b8';
+    radarCtx.fillRect((-1700 - 450 - lx) * scale, (900 - 250 - lz) * scale, 900 * scale, 500 * scale);
+
+    // Republic traffic blips
+    if (typeof NW !== 'undefined' && Array.isArray(NW.cars)) {
+      radarCtx.fillStyle = '#facc15';
+      for (const c of NW.cars) {
+        if (!c.g || !c.g.visible) continue;
+        const dx = (c.g.position.x - lx) * scale;
+        const dz = (c.g.position.z - lz) * scale;
+        if (Math.hypot(dx, dz) < cx - 4) {
+          radarCtx.fillRect(dx - 1.5, dz - 1.5, 3, 3);
+        }
+      }
+    }
+
+    // Flying airliner blips in new map
+    radarCtx.fillStyle = '#38bdf8';
+    for (const pl of LVL.newPlanes) {
+      if (!pl.mesh || !pl.mesh.visible) continue;
+      const dx = (pl.mesh.position.x - lx) * scale;
+      const dz = (pl.mesh.position.z - lz) * scale;
+      if (Math.hypot(dx, dz) < cx - 3) {
+        radarCtx.beginPath();
+        radarCtx.arc(dx, dz, 2.8, 0, PI * 2);
+        radarCtx.fill();
+      }
+    }
+
+    radarCtx.restore();
+
+    // Player chevron
+    radarCtx.fillStyle = '#ff007f';
+    radarCtx.beginPath();
+    radarCtx.moveTo(cx, cy - 6);
+    radarCtx.lineTo(cx + 4.5, cy + 5);
+    radarCtx.lineTo(cx - 4.5, cy + 5);
+    radarCtx.closePath();
+    radarCtx.fill();
+
+    const zoneEl = document.getElementById('zone-name');
+    if (zoneEl) {
+      let zone = 'REPUBLIC HIGHLANDS';
+      if (Math.hypot(lx, lz + 200) < 760) zone = 'REPUBLIC CITY';
+      else if (Math.hypot(lx + 1700, lz - 900) < 620) zone = 'REPUBLIC AIRFIELD';
+      else if (Math.hypot(lx, lz) > 2550) zone = 'REPUBLIC SEA';
+      zoneEl.textContent = zone;
+    }
+  }
+
+  const _origRenderRadar = typeof renderRadar === 'function' ? renderRadar : null;
+  window.renderRadar = function () {
+    if (LVL.current === 'new') {
+      const p = playerEntity.getPosition();
+      const h = playerEntity.getHeading();
+      drawNewMapRadar(p, h);
+    } else if (_origRenderRadar) {
+      _origRenderRadar();
+    }
+  };
+
+  /* ------------------------------------------------------------------
+   * HOOKS & LEVEL SWITCHER BUTTONS
+   * ------------------------------------------------------------------ */
+  const _origUpdateHUD = typeof updateHUD === 'function' ? updateHUD : null;
+  window.updateHUD = function (dt) {
+    if (_origUpdateHUD) _origUpdateHUD(dt);
+    updateNewMapAirTraffic(dt, clock ? clock.elapsedTime : 0);
+    updateGlobalIlluminationAndAO(dt);
+    applyLODs();
+  };
+
+  const _origEnterNew = typeof enterNew === 'function' ? enterNew : null;
+  if (_origEnterNew) {
+    window.enterNew = function () {
+      _origEnterNew();
+      scanSceneForLODs();
+      repairAllFaces();
+      refreshEnvironmentReflections();
+    };
+  }
+
+  function addLevelButtons() {
+    const spawnBtn = document.getElementById('btn-spawn-car');
+    if (!spawnBtn || !spawnBtn.parentElement || document.getElementById('btn-level-switch')) return;
+
+    const btn = document.createElement('button');
+    btn.id = 'btn-level-switch';
+    btn.className = 'hud-glass hover:bg-white/10 text-xs font-bold px-3 py-1.5 rounded-xl transition cursor-pointer text-amber-300';
+    btn.textContent = '🗺 LEVEL: OLD / NEW';
+    btn.onclick = () => loadLevel(LVL.current === 'old' ? 'new' : 'old');
+    spawnBtn.parentElement.appendChild(btn);
+  }
+
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      initLightingAndReflections();
+      scanSceneForLODs();
+      repairAllFaces();
+      addLevelButtons();
+      setInterval(() => {
+        scanSceneForLODs();
+        repairAllFaces();
+      }, 2000);
+    }, 800);
+  });
+
+  window.PS6_LevelSystem = {
+    loadLevel,
+    getCurrentLevel: () => LVL.current,
+    repairAllFaces,
+    refreshEnvironmentReflections
+  };
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: EXTERNAL 3D VEHICLE MODEL (.GLB / .GLTF) REPLACER ===== */
+(function () {
+  'use strict';
+
+  // 1. Configure your 3D model files (.glb / .gltf) per vehicle type or name
+  // Place these files in a `models/` folder next to your HTML file (or use full URLs)
+  const VEHICLE_MODEL_FILES = {
+    // By vehicle `type`
+    supercar: 'models/supercar.glb',
+    police:   'models/police_car.glb',
+    traffic:  'models/sedan.glb',
+    suv:      'models/suv.glb',
+    pickup:   'models/pickup.glb',
+    muscle:   'models/muscle_car.glb',
+    taxi:     'models/taxi.glb',
+    bus:      'models/bus.glb',
+    van:      'models/van.glb',
+    boat:     'models/speedboat.glb',
+
+    // Optional overrides by exact `vehicle.name` (lowercased)
+    'vice banshee gt':   'models/banshee_gt.glb',
+    'cheetah v8':        'models/cheetah.glb',
+    'infernus neon':     'models/infernus.glb',
+    'comet gt-r':        'models/comet.glb',
+    'vcpd interceptor':  'models/police_car.glb',
+    'moped':             'models/moped.glb',
+    'jet ski':           'models/jetski.glb'
+  };
+
+  // Desired target dimensions (in world units) so imported models match game physics/colliders
+  const TARGET_DIMENSIONS = {
+    supercar: { length: 4.8, width: 2.35, height: 1.35 },
+    police:   { length: 4.8, width: 2.35, height: 1.55 },
+    traffic:  { length: 4.7, width: 2.25, height: 1.48 },
+    suv:      { length: 5.0, width: 2.45, height: 1.85 },
+    pickup:   { length: 5.2, width: 2.45, height: 1.80 },
+    muscle:   { length: 4.9, width: 2.35, height: 1.38 },
+    taxi:     { length: 4.7, width: 2.25, height: 1.55 },
+    bus:      { length: 10.5, width: 2.65, height: 3.10 },
+    van:      { length: 5.3, width: 2.45, height: 2.35 },
+    boat:     { length: 8.5, width: 2.80, height: 2.10 }
+  };
+
+  const modelCache = new Map();   // url -> Promise<THREE.Group | null>
+  let gltfLoaderInstance = null;
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve) => {
+      if (document.querySelector(`script[src="${src}"]`)) return resolve(true);
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => resolve(true);
+      s.onerror = () => resolve(false);
+      document.head.appendChild(s);
+    });
+  }
+
+async function ensureGLTFLoader() {
+  if (gltfLoaderInstance) return gltfLoaderInstance;
+  if (window.THREE && window.THREE.GLTFLoader) {
+    gltfLoaderInstance = new window.THREE.GLTFLoader();
+    return gltfLoaderInstance;
+  }
+
+  const gltfUrls = [
+    'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js',
+    'https://unpkg.com/three@0.128.0/examples/js/loaders/GLTFLoader.js'
+  ];
+
+  for (const url of gltfUrls) {
+    await loadScriptOnce(url);
+    if (window.THREE && window.THREE.GLTFLoader) break;
+  }
+
+  // Fallback to ES module import if classic <script> was blocked or didn't expose THREE.GLTFLoader
+  if (!window.THREE || !window.THREE.GLTFLoader) {
+    try {
+      const mod = await import('https://esm.sh/three@0.128.0/examples/jsm/loaders/GLTFLoader.js');
+      if (mod && mod.GLTFLoader && window.THREE) {
+        window.THREE.GLTFLoader = mod.GLTFLoader;
+      }
+    } catch (e) {
+      // Ignore fallback error and handle below
+    }
+  }
+
+  if (!window.THREE || !window.THREE.GLTFLoader) {
+    console.warn('[VehicleModels] Failed to load THREE.GLTFLoader (check network/adblock/CSP)');
+    return null;
+  }
+
+  const loader = new window.THREE.GLTFLoader();
+
+  // Optional DRACOLoader (won't block GLTF loading if unavailable)
+  if (!window.THREE.DRACOLoader) {
+    await loadScriptOnce('https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/DRACOLoader.js');
+  }
+  if (window.THREE.DRACOLoader) {
+    try {
+      const draco = new window.THREE.DRACOLoader();
+      draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/libs/draco/');
+      loader.setDRACOLoader(draco);
+    } catch (e) {
+      // Proceed without Draco if decoder isn't reachable
+    }
+  }
+
+  gltfLoaderInstance = loader;
+  return loader;
+}
+
+  function resolveModelUrl(vehicle) {
+    if (vehicle.modelUrl) return vehicle.modelUrl;
+    const nameKey = (vehicle.name || '').trim().toLowerCase();
+    if (nameKey && VEHICLE_MODEL_FILES[nameKey]) {
+      return VEHICLE_MODEL_FILES[nameKey];
+    }
+    if (vehicle._boat && VEHICLE_MODEL_FILES.boat) {
+      return VEHICLE_MODEL_FILES.boat;
+    }
+    const typeKey = (vehicle.type || 'traffic').trim().toLowerCase();
+    return VEHICLE_MODEL_FILES[typeKey] || VEHICLE_MODEL_FILES.traffic || null;
+  }
+
+  function loadModelTemplate(url) {
+    if (!url) return Promise.resolve(null);
+    if (modelCache.has(url)) return modelCache.get(url);
+
+    const promise = (async () => {
+      const loader = await ensureGLTFLoader();
+      if (!loader) return null;
+
+      return new Promise((resolve) => {
+        loader.load(
+          url,
+          (gltf) => {
+            const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+            if (!root) return resolve(null);
+
+            root.traverse((obj) => {
+              if (obj.isMesh) {
+                obj.castShadow = true;
+                obj.receiveShadow = true;
+                if (obj.material) {
+                  obj.material.envMapIntensity = 1.25;
+                  obj.material.needsUpdate = true;
+                }
+              }
+            });
+            resolve(root);
+          },
+          undefined,
+          (err) => {
+            console.warn(`[VehicleModels] Could not load "${url}" (keeping fallback mesh):`, err?.message || err);
+            resolve(null);
+          }
+        );
+      });
+    })();
+
+    modelCache.set(url, promise);
+    return promise;
+  }
+
+  // Auto-fit imported model to the vehicle's expected footprint & ground contact
+  function normalizeModelToVehicle(modelRoot, vehicle) {
+    const wrapper = new THREE.Group();
+    wrapper.name = 'ExternalVehicleModel';
+
+    const box = new THREE.Box3().setFromObject(modelRoot);
+    if (box.isEmpty()) return wrapper;
+
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+
+    // If the model was exported sideways (X longer than Z), rotate +90 deg around Y so +Z is forward
+    if (size.x > size.z * 1.15) {
+      modelRoot.rotation.y += Math.PI / 2;
+      box.setFromObject(modelRoot);
+      box.getSize(size);
+      box.getCenter(center);
+    }
+
+    const typeKey = vehicle._boat ? 'boat' : (vehicle.type || 'traffic').toLowerCase();
+    const target = TARGET_DIMENSIONS[typeKey] || TARGET_DIMENSIONS.traffic;
+
+    const scaleZ = target.length / Math.max(size.z, 0.01);
+    const scaleX = target.width / Math.max(size.x, 0.01);
+    const uniformScale = Math.min(scaleZ, scaleX * 1.15);
+
+    modelRoot.scale.multiplyScalar(uniformScale);
+
+    // Recompute bounds after scaling to center X/Z and place bottom of tires/hull at y = 0
+    const scaledBox = new THREE.Box3().setFromObject(modelRoot);
+    const scaledCenter = scaledBox.getCenter(new THREE.Vector3());
+
+    modelRoot.position.x -= scaledCenter.x;
+    modelRoot.position.z -= scaledCenter.z;
+    modelRoot.position.y -= scaledBox.min.y;
+
+    wrapper.add(modelRoot);
+    return wrapper;
+  }
+
+  // Find wheel nodes inside the imported model so they spin & steer with the car
+  function bindModelWheels(modelRoot, vehicle) {
+    const foundWheels = [];
+    modelRoot.traverse((obj) => {
+      if (/wheel|tire|tyre|rim/i.test(obj.name || '') && (obj.isMesh || obj.isGroup)) {
+        foundWheels.push(obj);
+      }
+    });
+
+    if (foundWheels.length >= 4) {
+      // Sort front-to-back (Z descending) and left-to-right
+      foundWheels.sort((a, b) => b.position.z - a.position.z);
+      vehicle._modelWheels = foundWheels.slice(0, 4);
+    }
+  }
+
+  // Optional paint tinting for meshes named "body", "paint", "chassis", or "carpaint"
+  function applyPaintColor(modelRoot, hexColor) {
+    if (hexColor == null) return;
+    modelRoot.traverse((obj) => {
+      if (!obj.isMesh || !obj.material) return;
+      const tag = `${obj.name} ${obj.material.name || ''}`.toLowerCase();
+      if (/paint|body|chassis|shell|exterior/.test(tag)) {
+        obj.material = obj.material.clone();
+        obj.material.color.setHex(hexColor);
+      }
+    });
+  }
+
+  async function replaceVehicleWithModel(vehicle) {
+    if (!vehicle || !vehicle.mesh || vehicle._modelReplaced) return;
+    vehicle._modelReplaced = true;
+
+    const url = resolveModelUrl(vehicle);
+    const template = await loadModelTemplate(url);
+    if (!template || !vehicle.mesh) return;
+
+    const cloned = template.clone(true);
+    applyPaintColor(cloned, vehicle.color);
+    const fitted = normalizeModelToVehicle(cloned, vehicle);
+    bindModelWheels(fitted, vehicle);
+
+    // Hide procedural box meshes while keeping `vehicle.mesh` children intact so crash/LOD code never breaks
+    vehicle.mesh.children.forEach((child) => {
+      if (child !== vehicle.glow && child !== vehicle.int) {
+        child.visible = false;
+      }
+    });
+
+    vehicle.mesh.add(fitted);
+    vehicle.externalModel = fitted;
+  }
+
+  // Hook into Vehicle constructor & Vehicle.prototype.update
+  const origBuildMesh = Vehicle.prototype.buildMesh;
+  Vehicle.prototype.buildMesh = function () {
+    const group = origBuildMesh.call(this);
+    // Defer replacement slightly so `this.type`, `this.name`, and `this.color` are assigned
+    setTimeout(() => replaceVehicleWithModel(this), 0);
+    return group;
+  };
+
+  const origUpdate = Vehicle.prototype.update;
+  Vehicle.prototype.update = function (dt, isPlayerControlled) {
+    origUpdate.call(this, dt, isPlayerControlled);
+
+    // Animate imported model wheels if detected
+    if (this._modelWheels) {
+      const steer =
+        isPlayerControlled
+          ? ((keys['KeyA'] || keys['ArrowLeft'] || keys['TouchLeft'] ? 1 : 0) -
+             (keys['KeyD'] || keys['ArrowRight'] || keys['TouchRight'] ? 1 : 0))
+          : (this.aiSteer || 0);
+
+      this._modelWheels.forEach((w, idx) => {
+        w.rotation.x += this.speed * dt * 1.8;
+        if (idx < 2) w.rotation.y = steer * 0.35;
+      });
+    }
+
+    // Keep procedural box parts hidden if LOD system toggles children visibility
+    if (this.externalModel && this.mesh) {
+      for (let i = 0; i < this.mesh.children.length; i++) {
+        const ch = this.mesh.children[i];
+        if (ch !== this.externalModel && ch !== this.glow && ch !== this.int) {
+          ch.visible = false;
+        }
+      }
+      this.externalModel.visible = !(this === gameState.inVehicle && typeof cameraMode !== 'undefined' && cameraMode === 3);
+    }
+  };
+
+  // Expose helper to swap any vehicle's model at runtime (e.g., from console or trainer)
+  window.VH_VehicleModels = {
+    files: VEHICLE_MODEL_FILES,
+    replace: replaceVehicleWithModel,
+    replaceAll: () => {
+      if (Array.isArray(vehicles)) {
+        vehicles.forEach((v) => {
+          v._modelReplaced = false;
+          replaceVehicleWithModel(v);
+        });
+      }
+    }
+  };
+
+  // Replace any vehicles already spawned before this script ran
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      if (Array.isArray(vehicles)) {
+        vehicles.forEach(replaceVehicleWithModel);
+      }
+    }, 300);
+  });
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: PLAYER CLOTHING TEXTURES, 3D DETAILS & FLOATING FACE CLEANUP ===== */
+(function () {
+  'use strict';
+
+  function makeShirtTexture(baseHex = '#5eead4', accentHex = '#ff2a85', stripeHex = '#facc15') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+
+    // Base fabric color
+    ctx.fillStyle = baseHex;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Subtle cotton knit weave
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for (let y = 0; y < 256; y += 4) {
+      ctx.fillRect(0, y, 256, 1);
+    }
+    ctx.fillStyle = 'rgba(0,0,0,0.05)';
+    for (let x = 0; x < 256; x += 4) {
+      ctx.fillRect(x, 0, 1, 256);
+    }
+
+    // Retro Vice City chest stripes & sunset badge
+    ctx.fillStyle = accentHex;
+    ctx.fillRect(0, 92, 256, 14);
+    ctx.fillStyle = stripeHex;
+    ctx.fillRect(0, 110, 256, 8);
+
+    // Left-chest emblem circle
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(174, 72, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = stripeHex;
+    ctx.beginPath();
+    ctx.arc(174, 72, 12, Math.PI, 0);
+    ctx.fill();
+
+    // Bottom hem stitching
+    ctx.strokeStyle = 'rgba(15,23,42,0.28)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(6, 6, 244, 244);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function makeDenimTexture(baseHex = '#3b5b78') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = baseHex;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Diagonal denim twill lines
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1;
+    for (let i = -256; i < 512; i += 4) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i + 256, 256);
+      ctx.stroke();
+    }
+
+    // Subtle knee fade highlight
+    const grad = ctx.createRadialGradient(128, 128, 10, 128, 128, 115);
+    grad.addColorStop(0, 'rgba(255,255,255,0.12)');
+    grad.addColorStop(1, 'rgba(0,0,0,0.08)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Gold/amber denim side-seam stitching
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(10, 256);
+    ctx.moveTo(246, 0);
+    ctx.lineTo(246, 256);
+    ctx.stroke();
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function makeFabricBumpMap() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, 128, 128);
+
+    for (let y = 0; y < 128; y += 2) {
+      for (let x = 0; x < 128; x += 2) {
+        const v = ((x + y) % 4 === 0) ? 148 : 112;
+        ctx.fillStyle = `rgb(${v},${v},${v})`;
+        ctx.fillRect(x, y, 2, 2);
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(6, 6);
+    return tex;
+  }
+
+  function enhancePlayerClothes() {
+    if (typeof playerChar === 'undefined' || !playerChar || !playerChar.mesh) return;
+
+    // 1. Remove any floating/misplaced `face` group created by earlier face script
+    const staleFaces = [];
+    playerChar.mesh.traverse((obj) => {
+      if (obj.name === 'face') staleFaces.push(obj);
+    });
+    staleFaces.forEach((f) => f.parent && f.parent.remove(f));
+
+    if (playerChar._clothesEnhanced) return;
+    playerChar._clothesEnhanced = true;
+
+    const shirtTex = makeShirtTexture('#5eead4', '#ff2a85', '#facc15');
+    const denimTex = makeDenimTexture('#3b5b78');
+    const bumpTex = makeFabricBumpMap();
+
+    const shirtMat = new THREE.MeshStandardMaterial({
+      map: shirtTex,
+      bumpMap: bumpTex,
+      bumpScale: 0.015,
+      roughness: 0.78,
+      metalness: 0.04
+    });
+
+    const sleeveMat = new THREE.MeshStandardMaterial({
+      color: 0x5eead4,
+      bumpMap: bumpTex,
+      bumpScale: 0.015,
+      roughness: 0.78,
+      metalness: 0.04
+    });
+
+    const pantsMat = new THREE.MeshStandardMaterial({
+      map: denimTex,
+      bumpMap: bumpTex,
+      bumpScale: 0.02,
+      roughness: 0.85,
+      metalness: 0.05
+    });
+
+    // Collect body meshes by world Y / size to style torso, sleeves, pants, and shoes
+    playerChar.mesh.updateWorldMatrix(true, true);
+    const rootPos = playerChar.mesh.position;
+
+    const meshes = [];
+    playerChar.mesh.traverse((obj) => {
+      if (obj.isMesh && obj.geometry) {
+        const box = new THREE.Box3().setFromObject(obj);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        meshes.push({ obj, size, center, relY: center.y - rootPos.y });
+      }
+    });
+
+    meshes.forEach(({ obj, size, relY }) => {
+      const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+      if (!mat || !mat.color) return;
+      const hsl = {};
+      mat.color.getHSL(hsl);
+
+      // Teal/cyan shirt & sleeves (hue around 0.42 - 0.55)
+      if (hsl.h > 0.40 && hsl.h < 0.56 && hsl.s > 0.25) {
+        const isTorso = size.x > 0.34;
+        obj.material = isTorso ? shirtMat : sleeveMat;
+
+        if (isTorso && !obj.getObjectByName('shirtDetails')) {
+          const details = new THREE.Group();
+          details.name = 'shirtDetails';
+
+          // Crew-neck collar trim
+          const collar = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 0.46, 0.045, size.z * 0.52),
+            new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.8 })
+          );
+          collar.position.set(0, size.y * 0.5 + 0.01, 0.02);
+          details.add(collar);
+
+          // Chest pocket + trim
+          const pocket = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 0.2, size.y * 0.22, 0.02),
+            new THREE.MeshStandardMaterial({ color: 0x2dd4bf, roughness: 0.8 })
+          );
+          pocket.position.set(size.x * 0.22, size.y * 0.14, size.z * 0.5 + 0.008);
+          details.add(pocket);
+
+          // Waist belt & gold buckle at bottom of shirt
+          const belt = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 1.02, 0.065, size.z * 1.03),
+            new THREE.MeshStandardMaterial({ color: 0x1e1b18, roughness: 0.45, metalness: 0.2 })
+          );
+          belt.position.set(0, -size.y * 0.48, 0);
+          details.add(belt);
+
+          const buckle = new THREE.Mesh(
+            new THREE.BoxGeometry(0.11, 0.075, 0.025),
+            new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.25, metalness: 0.85 })
+          );
+          buckle.position.set(0, -size.y * 0.48, size.z * 0.515);
+          details.add(buckle);
+
+          obj.add(details);
+        } else if (!isTorso && !obj.getObjectByName('sleeveCuff')) {
+          // Darker teal cuff trim at bottom of short sleeves
+          const cuff = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 1.04, 0.035, size.z * 1.04),
+            new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.8 })
+          );
+          cuff.position.set(0, -size.y * 0.46, 0);
+          cuff.name = 'sleeveCuff';
+          obj.add(cuff);
+        }
+      }
+      // Blue/slate jeans (hue around 0.55 - 0.66)
+      else if (hsl.h >= 0.55 && hsl.h <= 0.67 && hsl.s > 0.15) {
+        obj.material = pantsMat;
+
+        if (!obj.getObjectByName('pantsDetails')) {
+          const pDet = new THREE.Group();
+          pDet.name = 'pantsDetails';
+
+          // Rolled denim cuff at ankles
+          const cuff = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 1.05, 0.045, size.z * 1.05),
+            new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.85 })
+          );
+          cuff.position.set(0, -size.y * 0.46, 0);
+          pDet.add(cuff);
+
+          // Knee seam patch
+          const knee = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 0.88, 0.03, 0.015),
+            new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.9 })
+          );
+          knee.position.set(0, 0, size.z * 0.5 + 0.004);
+          pDet.add(knee);
+
+          obj.add(pDet);
+        }
+      }
+      // White/light sneakers near ground (relY < 0.22 and bright lightness)
+      else if (relY < 0.22 && hsl.l > 0.72) {
+        if (!obj.getObjectByName('shoeDetails')) {
+          const sDet = new THREE.Group();
+          sDet.name = 'shoeDetails';
+
+          // Rubber outsole
+          const sole = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 1.04, 0.028, size.z * 1.04),
+            new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.7 })
+          );
+          sole.position.set(0, -size.y * 0.45, 0);
+          sDet.add(sole);
+
+          // Sneaker side stripe
+          const stripe = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x * 1.05, 0.025, size.z * 0.45),
+            new THREE.MeshStandardMaterial({ color: 0xff2a85, roughness: 0.5 })
+          );
+          stripe.position.set(0, 0.005, 0);
+          sDet.add(stripe);
+
+          obj.add(sDet);
+        }
+      }
+    });
+  }
+
+  // Override `PS6_FixPlayerFace` so the old floating face script doesn't re-add it
+  window.PS6_FixPlayerFace = function () {
+    enhancePlayerClothes();
+  };
+
+  window.addEventListener('load', () => {
+    setTimeout(enhancePlayerClothes, 450);
+    setInterval(enhancePlayerClothes, 2000);
+  });
+
+  window.PS6_EnhanceClothes = enhancePlayerClothes;
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: PROCEDURAL MAIN MENU SYNTH MUSIC ===== */
+(function () {
+  'use strict';
+
+  let ctx = null;
+  let masterGain = null;
+  let isPlaying = false;
+  let stepIndex = 0;
+  let timerId = null;
+
+  // Lush minor-9th synthwave/coastal chords (frequencies in Hz)
+  const CHORDS = [
+    [130.81, 196.00, 233.08, 293.66], // Cm9
+    [103.83, 155.56, 196.00, 233.08], // Abmaj9
+    [77.78,  116.54, 155.56, 196.00], // Eb / Bb bass feel
+    [87.31,  130.81, 174.61, 220.00]  // Fm9
+  ];
+
+  const ARP_NOTES = [
+    261.63, 311.13, 392.00, 466.16, 587.33, 466.16, 392.00, 311.13,
+    207.65, 261.63, 311.13, 392.00, 466.16, 392.00, 311.13, 261.63,
+    155.56, 233.08, 311.13, 392.00, 466.16, 392.00, 311.13, 233.08,
+    174.61, 220.00, 261.63, 349.23, 440.00, 349.23, 261.63, 220.00
+  ];
+
+  function ensureAudio() {
+    if (ctx) return true;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    ctx = new AudioCtx();
+    masterGain = ctx.createGain();
+    masterGain.gain.value = 0.0001;
+    masterGain.connect(ctx.destination);
+    return true;
+  }
+
+  function playPadChord(freqs, duration) {
+    if (!ctx || !masterGain || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      osc.type = idx === 0 ? 'triangle' : 'sawtooth';
+      osc.frequency.setValueAtTime(f, now);
+      osc.detune.setValueAtTime((idx - 1.5) * 6, now);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(950, now);
+      filter.frequency.exponentialRampToValueAtTime(420, now + duration);
+
+      const peak = idx === 0 ? 0.09 : 0.032;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(peak, now + 0.35);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(masterGain);
+
+      osc.start(now);
+      osc.stop(now + duration + 0.05);
+    });
+  }
+
+  function playArpNote(freq, duration) {
+    if (!ctx || !masterGain || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1800, now);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.045, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc.start(now);
+    osc.stop(now + duration + 0.03);
+  }
+
+  function tick() {
+    if (!isPlaying) return;
+
+    if (stepIndex % 8 === 0) {
+      const chordIdx = Math.floor(stepIndex / 8) % CHORDS.length;
+      playPadChord(CHORDS[chordIdx], 2.35);
+    }
+
+    const note = ARP_NOTES[stepIndex % ARP_NOTES.length];
+    playArpNote(note, 0.28);
+    stepIndex++;
+  }
+
+  function startMenuMusic() {
+    if (isPlaying) return;
+    if (!ensureAudio()) return;
+
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    isPlaying = true;
+    masterGain.gain.cancelScheduledValues(ctx.currentTime);
+    masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), ctx.currentTime);
+    masterGain.gain.linearRampToValueAtTime(0.55, ctx.currentTime + 1.2);
+
+    tick();
+    timerId = setInterval(tick, 300); // ~100 BPM eighth-note pulse
+  }
+
+  function stopMenuMusic() {
+    if (!isPlaying) return;
+    isPlaying = false;
+    if (timerId) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+    if (ctx && masterGain) {
+      masterGain.gain.cancelScheduledValues(ctx.currentTime);
+      masterGain.gain.setValueAtTime(Math.max(masterGain.gain.value, 0.0001), ctx.currentTime);
+      masterGain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.6);
+    }
+  }
+
+  function syncMenuMusicState() {
+    const started = typeof isGameStarted !== 'undefined' && !!isGameStarted;
+    if (!started) {
+      startMenuMusic();
+    } else {
+      stopMenuMusic();
+    }
+  }
+
+  // Browsers require a user gesture to unlock AudioContext
+  ['pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
+    window.addEventListener(evt, () => {
+      if (typeof isGameStarted === 'undefined' || !isGameStarted) {
+        startMenuMusic();
+      }
+    }, { passive: true });
+  });
+
+  window.addEventListener('load', () => {
+    syncMenuMusicState();
+    setInterval(syncMenuMusicState, 400);
+  });
+
+  window.PS6_MenuMusic = {
+    start: startMenuMusic,
+    stop: stopMenuMusic
+  };
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: DECEMBER SNOW, OWNER BIRTHDAY (DEC 11) & CALENDAR EVENTS ===== */
+(function () {
+  'use strict';
+
+  const PI = Math.PI;
+
+  // Optional test date override, e.g. window.PS6_Events.setTestDate(2026, 12, 11)
+  let testDate = null;
+
+  function getActiveDate() {
+    if (testDate) return testDate;
+    const now = new Date();
+    return {
+      year: now.getFullYear(),
+      month: now.getMonth() + 1, // 1..12
+      day: now.getDate()        // 1..31
+    };
+  }
+
+  const SPECIAL_EVENTS = [
+    {
+      id: 'new_year',
+      name: 'NEW YEAR CELEBRATION',
+      match: (m, d) => (m === 1 && d === 1) || (m === 12 && d === 31),
+      color: 0xfacc15,
+      accent: '#facc15',
+      message: '🎆 HAPPY NEW YEAR! Fireworks & golden celebration active!'
+    },
+    {
+      id: 'valentines',
+      name: 'NEON VALENTINE NIGHT',
+      match: (m, d) => m === 2 && d === 14,
+      color: 0xff2a85,
+      accent: '#ff2a85',
+      message: '💘 VALENTINE SPECIAL! Neon rose vibes across the city!'
+    },
+    {
+      id: 'st_patricks',
+      name: 'EMERALD LUCK DAY',
+      match: (m, d) => m === 3 && d === 17,
+      color: 0x10b981,
+      accent: '#34d399',
+      message: '🍀 EMERALD LUCK DAY! Emerald lights & lucky vibes!'
+    },
+    {
+      id: 'earth_day',
+      name: 'EARTH DAY GREEN SURGE',
+      match: (m, d) => m === 4 && d === 22,
+      color: 0x22c55e,
+      accent: '#4ade80',
+      message: '🌿 EARTH DAY! Lush nature & emerald glow active!'
+    },
+    {
+      id: 'summer_solstice',
+      name: 'SOLSTICE SUNSET FESTIVAL',
+      match: (m, d) => m === 6 && d === 21,
+      color: 0xf97316,
+      accent: '#fb923c',
+      message: '☀️ SUMMER SOLSTICE! Warm golden-hour festival energy!'
+    },
+    {
+      id: 'summer_bash',
+      name: 'MID-SUMMER FIREWORKS BASH',
+      match: (m, d) => m === 7 && d === 4,
+      color: 0x38bdf8,
+      accent: '#38bdf8',
+      message: '🎇 SUMMER BASH! Sky lights & coastal celebration!'
+    },
+    {
+      id: 'halloween',
+      name: 'SPOOKY HALLOWEEN NIGHT',
+      match: (m, d) => m === 10 && d === 31,
+      color: 0xa855f7,
+      accent: '#c084fc',
+      message: '🎃 HALLOWEEN SPECIAL! Spooky purple & pumpkin glow!'
+    },
+    {
+      id: 'owner_birthday',
+      name: "🎂 OWNER'S BIRTHDAY CELEBRATION",
+      match: (m, d) => m === 12 && d === 11,
+      color: 0xf43f5e,
+      accent: '#fde047',
+      message: "🎂 HAPPY BIRTHDAY OWNER! December 11th Birthday Party is live!"
+    },
+    {
+      id: 'winter_fest',
+      name: 'WINTER HOLIDAY FEST',
+      match: (m, d) => m === 12 && (d === 24 || d === 25),
+      color: 0xef4444,
+      accent: '#86efac',
+      message: '🎄 WINTER HOLIDAY FEST! Festive lights & heavy snow!'
+    }
+  ];
+
+  const STATE = {
+    snowPoints: null,
+    snowPositions: null,
+    snowVelocities: null,
+    snowCount: 2600,
+    snowOverlayActive: false,
+    celebrationGroup: null,
+    celebrationLight: null,
+    activeEventId: null,
+    bannerEl: null
+  };
+
+  function getActiveEvents(m, d) {
+    return SPECIAL_EVENTS.filter((ev) => ev.match(m, d));
+  }
+
+  function ensureBanner() {
+    if (STATE.bannerEl) return STATE.bannerEl;
+    const el = document.createElement('div');
+    el.id = 'ps6-event-banner';
+    el.style.cssText = [
+      'position:fixed',
+      'top:68px',
+      'left:50%',
+      'transform:translateX(-50%)',
+      'z-index:9999',
+      'pointer-events:none',
+      'padding:6px 14px',
+      'border-radius:999px',
+      'font-size:12px',
+      'font-weight:800',
+      'letter-spacing:0.06em',
+      'color:#fff',
+      'background:rgba(15,23,42,0.78)',
+      'border:1px solid rgba(255,255,255,0.22)',
+      'box-shadow:0 8px 24px rgba(0,0,0,0.35)',
+      'backdrop-filter:blur(8px)',
+      'display:none',
+      'white-space:nowrap'
+    ].join(';');
+    document.body.appendChild(el);
+    STATE.bannerEl = el;
+    return el;
+  }
+
+  function initSnow() {
+    if (STATE.snowPoints || typeof scene === 'undefined' || !scene) return;
+
+    const count = STATE.snowCount;
+    const positions = new Float32Array(count * 3);
+    const velocities = new Float32Array(count * 3);
+
+    const origin = (typeof playerEntity !== 'undefined' && playerEntity.getPosition)
+      ? playerEntity.getPosition()
+      : new THREE.Vector3(0, 0, 0);
+
+    for (let i = 0; i < count; i++) {
+      const i3 = i * 3;
+      positions[i3]     = origin.x + (Math.random() - 0.5) * 140;
+      positions[i3 + 1] = origin.y + Math.random() * 55 + 2;
+      positions[i3 + 2] = origin.z + (Math.random() - 0.5) * 140;
+
+      velocities[i3]     = (Math.random() - 0.5) * 2.2;
+      velocities[i3 + 1] = -(5.5 + Math.random() * 5.0);
+      velocities[i3 + 2] = (Math.random() - 0.5) * 2.2;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const mat = new THREE.PointsMaterial({
+      color: 0xffffff,
+      size: 0.55,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false
+    });
+
+    const points = new THREE.Points(geo, mat);
+    points.userData.v9keep = true;
+    points.frustumCulled = false;
+    scene.add(points);
+
+    STATE.snowPoints = points;
+    STATE.snowPositions = positions;
+    STATE.snowVelocities = velocities;
+  }
+
+  function applyDecemberGroundSnow(isDecember) {
+    if (typeof scene === 'undefined' || !scene) return;
+    if (isDecember && STATE.snowOverlayActive) return;
+    if (!isDecember && !STATE.snowOverlayActive) return;
+
+    STATE.snowOverlayActive = isDecember;
+
+    scene.traverse((obj) => {
+      if (!obj.isMesh || !obj.material) return;
+      if (obj === STATE.snowPoints || (obj.userData && obj.userData.isCelebration)) return;
+
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach((m) => {
+        if (!m || !m.color) return;
+        if (!m._origColor) m._origColor = m.color.clone();
+
+        if (isDecember) {
+          // Tint upward-facing/ground/roof surfaces with crisp snow while keeping dark/emissive accents
+          const box = new THREE.Box3().setFromObject(obj);
+          const size = box.getSize(new THREE.Vector3());
+          const isGroundOrRoof = size.x > 18 && size.z > 18 && size.y < 14;
+          if (isGroundOrRoof || obj === window.waterMesh) {
+            m.color.copy(m._origColor).lerp(new THREE.Color(0xeef6ff), 0.72);
+          } else {
+            m.color.copy(m._origColor).lerp(new THREE.Color(0xe2e8f0), 0.22);
+          }
+        } else {
+          m.color.copy(m._origColor);
+        }
+      });
+    });
+  }
+
+  function ensureCelebrationRig(primaryHex) {
+    if (typeof scene === 'undefined' || !scene) return;
+
+    if (!STATE.celebrationGroup) {
+      const g = new THREE.Group();
+      g.userData.v9keep = true;
+      g.userData.isCelebration = true;
+
+      // Orbiting festive confetti/lantern nodes around the player
+      const pieceGeo = new THREE.OctahedronGeometry(0.26, 0);
+      const colors = [0xff2a85, 0xfacc15, 0x38bdf8, 0x4ade80, 0xf43f5e];
+      for (let i = 0; i < 24; i++) {
+        const mat = new THREE.MeshBasicMaterial({ color: colors[i % colors.length] });
+        const m = new THREE.Mesh(pieceGeo, mat);
+        m.userData = {
+          angle: (i / 24) * PI * 2,
+          radius: 3.5 + (i % 3) * 1.4,
+          yOffset: 1.4 + (i % 4) * 0.75,
+          speed: (i % 2 === 0 ? 1 : -1) * (0.9 + (i % 5) * 0.2)
+        };
+        g.add(m);
+      }
+
+      scene.add(g);
+      STATE.celebrationGroup = g;
+    }
+
+    if (!STATE.celebrationLight) {
+      const light = new THREE.PointLight(primaryHex || 0xfacc15, 1.4, 28);
+      light.userData.v9keep = true;
+      scene.add(light);
+      STATE.celebrationLight = light;
+    } else if (primaryHex) {
+      STATE.celebrationLight.color.setHex(primaryHex);
+    }
+  }
+
+  function updateSnow(dt, isDecember) {
+    if (!isDecember) {
+      if (STATE.snowPoints) STATE.snowPoints.visible = false;
+      applyDecemberGroundSnow(false);
+      return;
+    }
+
+    initSnow();
+    applyDecemberGroundSnow(true);
+    if (!STATE.snowPoints || !STATE.snowPositions) return;
+
+    STATE.snowPoints.visible = true;
+    const p = (typeof playerEntity !== 'undefined' && playerEntity.getPosition)
+      ? playerEntity.getPosition()
+      : new THREE.Vector3(0, 0, 0);
+
+    const pos = STATE.snowPositions;
+    const vel = STATE.snowVelocities;
+    const spread = 70;
+
+    for (let i = 0; i < STATE.snowCount; i++) {
+      const i3 = i * 3;
+      pos[i3]     += vel[i3] * dt;
+      pos[i3 + 1] += vel[i3 + 1] * dt;
+      pos[i3 + 2] += vel[i3 + 2] * dt;
+
+      if (
+        pos[i3 + 1] < p.y - 4 ||
+        Math.abs(pos[i3] - p.x) > spread ||
+        Math.abs(pos[i3 + 2] - p.z) > spread
+      ) {
+        pos[i3]     = p.x + (Math.random() - 0.5) * spread * 2;
+        pos[i3 + 1] = p.y + 26 + Math.random() * 24;
+        pos[i3 + 2] = p.z + (Math.random() - 0.5) * spread * 2;
+      }
+    }
+
+    STATE.snowPoints.geometry.attributes.position.needsUpdate = true;
+  }
+
+  function updateCalendarEvents(dt, elapsed) {
+    const { month, day } = getActiveDate();
+    const isDecember = month === 12;
+    const events = getActiveEvents(month, day);
+    const banner = ensureBanner();
+
+    updateSnow(dt, isDecember);
+
+    if (events.length > 0) {
+      const primary = events[0];
+      ensureCelebrationRig(primary.color);
+
+      const p = (typeof playerEntity !== 'undefined' && playerEntity.getPosition)
+        ? playerEntity.getPosition()
+        : new THREE.Vector3(0, 0, 0);
+
+      if (STATE.celebrationGroup) {
+        STATE.celebrationGroup.visible = true;
+        STATE.celebrationGroup.position.set(p.x, p.y, p.z);
+        STATE.celebrationGroup.children.forEach((child, idx) => {
+          const d = child.userData;
+          const a = d.angle + elapsed * d.speed;
+          child.position.set(
+            Math.cos(a) * d.radius,
+            d.yOffset + Math.sin(elapsed * 2.5 + idx) * 0.35,
+            Math.sin(a) * d.radius
+          );
+          child.rotation.x += dt * 2.4;
+          child.rotation.y += dt * 3.1;
+        });
+      }
+
+      if (STATE.celebrationLight) {
+        STATE.celebrationLight.visible = true;
+        STATE.celebrationLight.position.set(p.x, p.y + 4.5, p.z);
+        STATE.celebrationLight.intensity = 1.2 + Math.sin(elapsed * 5) * 0.4;
+      }
+
+      const labels = events.map((e) => e.name).join(' • ');
+      banner.style.display = 'block';
+      banner.style.borderColor = primary.accent;
+      banner.textContent = `📅 ${month}/${day}: ${labels}`;
+
+      const signature = events.map((e) => e.id).join(',');
+      if (STATE.activeEventId !== signature) {
+        STATE.activeEventId = signature;
+        if (typeof showToast === 'function') {
+          showToast(primary.message);
+        }
+      }
+    } else {
+      STATE.activeEventId = null;
+      if (STATE.celebrationGroup) STATE.celebrationGroup.visible = false;
+      if (STATE.celebrationLight) STATE.celebrationLight.visible = false;
+
+      if (isDecember) {
+        banner.style.display = 'block';
+        banner.style.borderColor = '#bae6fd';
+        banner.textContent = `❄️ DECEMBER SNOW ACTIVE (${month}/${day})`;
+      } else {
+        banner.style.display = 'none';
+      }
+    }
+  }
+
+  const prevRender = window.VH_render;
+  let lastNow = performance.now();
+  window.VH_render = function () {
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+    lastNow = now;
+
+    if (typeof scene !== 'undefined' && scene && !window.VH_PAUSED) {
+      updateCalendarEvents(dt, now / 1000);
+    }
+
+    if (typeof prevRender === 'function') {
+      prevRender();
+    } else if (typeof renderer !== 'undefined' && typeof scene !== 'undefined' && typeof camera !== 'undefined') {
+      renderer.render(scene, camera);
+    }
+  };
+
+  window.PS6_Events = {
+    setTestDate: (year, month, day) => {
+      testDate = month && day ? { year: year || 2026, month, day } : null;
+      STATE.activeEventId = null;
+      updateCalendarEvents(0.016, performance.now() / 1000);
+    },
+    clearTestDate: () => {
+      testDate = null;
+      STATE.activeEventId = null;
+      updateCalendarEvents(0.016, performance.now() / 1000);
+    },
+    getActiveDate,
+    events: SPECIAL_EVENTS
+  };
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: MULTI-TOUCH MOBILE CONTROLS (ON-FOOT, DRIVING & FLIGHT) ===== */
+(function () {
+  'use strict';
+
+  const STATE = {
+    root: null,
+    stickZone: null,
+    stickKnob: null,
+    stickTouchId: null,
+    lookTouchId: null,
+    lastLookX: 0,
+    lastLookY: 0,
+    mode: 'foot', // 'foot' | 'car' | 'plane'
+    forceShow: false
+  };
+
+  function setVirtualKey(code, isDown) {
+    if (typeof keys !== 'undefined') keys[code] = isDown;
+    if (window.KD) window.KD[code] = isDown;
+  }
+
+  function pulseKey(code, keyChar) {
+    setVirtualKey(code, true);
+    window.dispatchEvent(new KeyboardEvent('keydown', { code, key: keyChar || code, bubbles: true }));
+    setTimeout(() => {
+      setVirtualKey(code, false);
+      window.dispatchEvent(new KeyboardEvent('keyup', { code, key: keyChar || code, bubbles: true }));
+    }, 90);
+  }
+
+  function isTouchEnvironment() {
+    if (STATE.forceShow) return true;
+    return ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || window.innerWidth <= 920;
+  }
+
+  function injectStyles() {
+    if (document.getElementById('ps6-mobile-css')) return;
+    const style = document.createElement('style');
+    style.id = 'ps6-mobile-css';
+    style.textContent = `
+      #ps6-mobile-hud {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 9990;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: none;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      .ps6-touch-btn {
+        pointer-events: auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.58);
+        border: 1.5px solid rgba(255, 255, 255, 0.25);
+        color: #f8fafc;
+        font-weight: 800;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+        transition: transform 0.08s ease, background 0.1s ease, border-color 0.1s ease;
+      }
+      .ps6-touch-btn.active,
+      .ps6-touch-btn:active {
+        transform: scale(0.92);
+        background: rgba(56, 189, 248, 0.45);
+        border-color: #38bdf8;
+      }
+      #ps6-stick-zone {
+        position: absolute;
+        left: 22px;
+        bottom: 24px;
+        width: 126px;
+        height: 126px;
+        border-radius: 50%;
+        background: rgba(15, 23, 42, 0.42);
+        border: 2px solid rgba(255, 255, 255, 0.22);
+        pointer-events: auto;
+        backdrop-filter: blur(4px);
+      }
+      #ps6-stick-knob {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 52px;
+        height: 52px;
+        margin-left: -26px;
+        margin-top: -26px;
+        border-radius: 50%;
+        background: radial-gradient(circle at 35% 35%, rgba(255,255,255,0.85), rgba(56,189,248,0.65));
+        border: 2px solid rgba(255, 255, 255, 0.65);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        pointer-events: none;
+      }
+      #ps6-right-pad {
+        position: absolute;
+        right: 20px;
+        bottom: 22px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 12px;
+        pointer-events: none;
+      }
+      .ps6-btn-row {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+      }
+      .ps6-circle-lg { width: 66px; height: 66px; font-size: 14px; }
+      .ps6-circle-md { width: 54px; height: 54px; font-size: 12px; }
+      .ps6-pedal { width: 62px; height: 78px; border-radius: 18px; font-size: 12px; flex-direction: column; gap: 2px; }
+      .ps6-accent-pink { border-color: rgba(255, 42, 133, 0.7); }
+      .ps6-accent-green { border-color: rgba(74, 222, 128, 0.7); }
+      .ps6-accent-red { border-color: rgba(248, 113, 113, 0.7); }
+      .ps6-accent-amber { border-color: rgba(250, 204, 21, 0.7); }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function bindHoldButton(btn, keyCodes, onTap) {
+    const codes = Array.isArray(keyCodes) ? keyCodes : [keyCodes];
+    let activeTouch = null;
+
+    const press = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.changedTouches && e.changedTouches.length > 0) {
+        activeTouch = e.changedTouches[0].identifier;
+      }
+      btn.classList.add('active');
+      codes.forEach((c) => setVirtualKey(c, true));
+      if (onTap) onTap();
+    };
+
+    const release = (e) => {
+      if (e.changedTouches && activeTouch !== null) {
+        const match = Array.from(e.changedTouches).some((t) => t.identifier === activeTouch);
+        if (!match) return;
+      }
+      activeTouch = null;
+      btn.classList.remove('active');
+      codes.forEach((c) => setVirtualKey(c, false));
+    };
+
+    btn.addEventListener('touchstart', press, { passive: false });
+    btn.addEventListener('touchend', release, { passive: false });
+    btn.addEventListener('touchcancel', release, { passive: false });
+    btn.addEventListener('mousedown', press);
+    window.addEventListener('mouseup', release);
+  }
+
+  function makeBtn(label, extraClass, keyCodes, onTap) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ps6-touch-btn ${extraClass}`;
+    btn.innerHTML = label;
+    if (keyCodes || onTap) bindHoldButton(btn, keyCodes || [], onTap);
+    return btn;
+  }
+
+  function resetStick() {
+    STATE.stickTouchId = null;
+    if (STATE.stickKnob) {
+      STATE.stickKnob.style.transform = 'translate3d(0px, 0px, 0px)';
+    }
+    ['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'TouchLeft', 'TouchRight']
+      .forEach((c) => setVirtualKey(c, false));
+  }
+
+  function updateStickFromTouch(touch) {
+    if (!STATE.stickZone || !STATE.stickKnob) return;
+    const rect = STATE.stickZone.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const maxR = rect.width * 0.38;
+
+    let dx = touch.clientX - cx;
+    let dy = touch.clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxR) {
+      dx = (dx / dist) * maxR;
+      dy = (dy / dist) * maxR;
+    }
+
+    STATE.stickKnob.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px)`;
+
+    const nx = dx / maxR;
+    const ny = dy / maxR;
+    const dead = 0.22;
+
+    const left = nx < -dead;
+    const right = nx > dead;
+    const up = ny < -dead;
+    const down = ny > dead;
+
+    setVirtualKey('KeyA', left);
+    setVirtualKey('ArrowLeft', left);
+    setVirtualKey('TouchLeft', left);
+
+    setVirtualKey('KeyD', right);
+    setVirtualKey('ArrowRight', right);
+    setVirtualKey('TouchRight', right);
+
+    // In car mode, gas/brake pedals handle throttle, while stick steers; on foot/plane, stick controls pitch/forward-back too
+    if (STATE.mode === 'car') {
+      setVirtualKey('KeyW', false);
+      setVirtualKey('KeyS', false);
+    } else {
+      setVirtualKey('KeyW', up);
+      setVirtualKey('ArrowUp', up);
+      setVirtualKey('KeyS', down);
+      setVirtualKey('ArrowDown', down);
+    }
+  }
+
+  function buildUI() {
+    if (STATE.root) return;
+    injectStyles();
+
+    const root = document.createElement('div');
+    root.id = 'ps6-mobile-hud';
+
+    // Left virtual analog stick
+    const stickZone = document.createElement('div');
+    stickZone.id = 'ps6-stick-zone';
+    const stickKnob = document.createElement('div');
+    stickKnob.id = 'ps6-stick-knob';
+    stickZone.appendChild(stickKnob);
+    root.appendChild(stickZone);
+
+    stickZone.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      if (STATE.stickTouchId !== null) return;
+      const t = e.changedTouches[0];
+      STATE.stickTouchId = t.identifier;
+      updateStickFromTouch(t);
+    }, { passive: false });
+
+    stickZone.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === STATE.stickTouchId) {
+          updateStickFromTouch(t);
+          break;
+        }
+      }
+    }, { passive: false });
+
+    const endStickTouch = (e) => {
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === STATE.stickTouchId) {
+          resetStick();
+          break;
+        }
+      }
+    };
+    stickZone.addEventListener('touchend', endStickTouch, { passive: false });
+    stickZone.addEventListener('touchcancel', endStickTouch, { passive: false });
+
+    // Right-side touch-drag camera rotation on empty screen space
+    window.addEventListener('touchstart', (e) => {
+      if (!isTouchEnvironment()) return;
+      if (typeof isGameStarted !== 'undefined' && !isGameStarted) return;
+      if (STATE.lookTouchId !== null) return;
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.clientX > window.innerWidth * 0.42 && !t.target.closest('button, #ps6-stick-zone')) {
+          STATE.lookTouchId = t.identifier;
+          STATE.lastLookX = t.clientX;
+          STATE.lastLookY = t.clientY;
+          break;
+        }
+      }
+    }, { passive: true });
+
+    window.addEventListener('touchmove', (e) => {
+      if (STATE.lookTouchId === null) return;
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === STATE.lookTouchId) {
+          const dx = t.clientX - STATE.lastLookX;
+          const dy = t.clientY - STATE.lastLookY;
+          STATE.lastLookX = t.clientX;
+          STATE.lastLookY = t.clientY;
+
+          // Feed camera yaw/pitch variables if present in main game loop
+          if (typeof camYaw === 'number') window.camYaw -= dx * 0.0065;
+          if (typeof camPitch === 'number') {
+            window.camPitch = Math.max(-0.55, Math.min(1.15, window.camPitch + dy * 0.005));
+          }
+          break;
+        }
+      }
+    }, { passive: true });
+
+    const endLookTouch = (e) => {
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === STATE.lookTouchId) {
+          STATE.lookTouchId = null;
+          break;
+        }
+      }
+    };
+    window.addEventListener('touchend', endLookTouch, { passive: true });
+    window.addEventListener('touchcancel', endLookTouch, { passive: true });
+
+    // Right-side action clusters (On-Foot, Car, Plane)
+    const rightPad = document.createElement('div');
+    rightPad.id = 'ps6-right-pad';
+
+    // Top utility row: Enter/Exit Vehicle (F) + Camera Switch (C)
+    const topRow = document.createElement('div');
+    topRow.className = 'ps6-btn-row';
+    const btnCam = makeBtn('📷 CAM', 'ps6-circle-md', null, () => pulseKey('KeyC', 'c'));
+    const btnEnter = makeBtn('🚪 ENTER', 'ps6-circle-md ps6-accent-amber', null, () => pulseKey('KeyF', 'f'));
+    topRow.appendChild(btnCam);
+    topRow.appendChild(btnEnter);
+    rightPad.appendChild(topRow);
+
+    // On-foot action row: Sprint + Jump
+    const footRow = document.createElement('div');
+    footRow.className = 'ps6-btn-row';
+    footRow.dataset.mode = 'foot';
+    footRow.appendChild(makeBtn('⚡ RUN', 'ps6-circle-md ps6-accent-pink', ['ShiftLeft', 'ShiftRight']));
+    footRow.appendChild(makeBtn('⬆ JUMP', 'ps6-circle-lg ps6-accent-green', ['Space']));
+    rightPad.appendChild(footRow);
+
+    // Driving action row: Handbrake + Brake/Rev + Gas
+    const carRow = document.createElement('div');
+    carRow.className = 'ps6-btn-row';
+    carRow.dataset.mode = 'car';
+    carRow.style.display = 'none';
+    carRow.appendChild(makeBtn('DRIFT', 'ps6-circle-md ps6-accent-amber', ['Space']));
+    carRow.appendChild(makeBtn('BRAKE<br>REV', 'ps6-pedal ps6-accent-red', ['KeyS', 'ArrowDown']));
+    carRow.appendChild(makeBtn('GAS', 'ps6-pedal ps6-accent-green', ['KeyW', 'ArrowUp']));
+    rightPad.appendChild(carRow);
+
+    // Flight action row: Yaw L/R + Throttle Down/Up
+    const planeRow = document.createElement('div');
+    planeRow.className = 'ps6-btn-row';
+    planeRow.dataset.mode = 'plane';
+    planeRow.style.display = 'none';
+    planeRow.appendChild(makeBtn('YAW L', 'ps6-circle-md', ['KeyQ']));
+    planeRow.appendChild(makeBtn('YAW R', 'ps6-circle-md', ['KeyE']));
+    planeRow.appendChild(makeBtn('THR -', 'ps6-pedal ps6-accent-red', ['ControlLeft']));
+    planeRow.appendChild(makeBtn('THR +', 'ps6-pedal ps6-accent-green', ['ShiftLeft']));
+    rightPad.appendChild(planeRow);
+
+    root.appendChild(rightPad);
+    document.body.appendChild(root);
+
+    STATE.root = root;
+    STATE.stickZone = stickZone;
+    STATE.stickKnob = stickKnob;
+    STATE.btnEnter = btnEnter;
+    STATE.footRow = footRow;
+    STATE.carRow = carRow;
+    STATE.planeRow = planeRow;
+  }
+
+  function detectControlMode() {
+    const inExtraPlane = window.PS6_Planes && Array.isArray(window.PS6_Planes.fleet) &&
+      window.PS6_Planes.fleet.some((p) => p && p.mesh && typeof playerChar !== 'undefined' && playerChar.mesh && !playerChar.mesh.visible && p.mesh.position.distanceTo(playerChar.pos) < 5);
+    const inBasePlane = typeof inPlane !== 'undefined' && !!inPlane;
+    if (inExtraPlane || inBasePlane) return 'plane';
+
+    if (typeof gameState !== 'undefined' && gameState.inVehicle) return 'car';
+    return 'foot';
+  }
+
+  function syncMobileControls() {
+    buildUI();
+    if (!STATE.root) return;
+
+    const started = typeof isGameStarted !== 'undefined' && !!isGameStarted;
+    const show = started && isTouchEnvironment();
+    STATE.root.style.display = show ? 'block' : 'none';
+    if (!show) return;
+
+    const nextMode = detectControlMode();
+    if (nextMode !== STATE.mode) {
+      resetStick();
+      STATE.mode = nextMode;
+    }
+
+    STATE.footRow.style.display = STATE.mode === 'foot' ? 'flex' : 'none';
+    STATE.carRow.style.display = STATE.mode === 'car' ? 'flex' : 'none';
+    STATE.planeRow.style.display = STATE.mode === 'plane' ? 'flex' : 'none';
+    STATE.btnEnter.innerHTML = STATE.mode === 'foot' ? '🚪 ENTER' : '🚪 EXIT';
+  }
+
+  window.addEventListener('load', () => {
+    buildUI();
+    syncMobileControls();
+    setInterval(syncMobileControls, 250);
+
+    // Optional toggle button in top HUD so desktop users can also test mobile controls
+    const spawnBtn = document.getElementById('btn-spawn-car');
+    if (spawnBtn && spawnBtn.parentElement && !document.getElementById('btn-toggle-mobile')) {
+      const btn = document.createElement('button');
+      btn.id = 'btn-toggle-mobile';
+      btn.className = 'hud-glass hover:bg-white/10 text-xs font-bold px-3 py-1.5 rounded-xl transition cursor-pointer text-emerald-300';
+      btn.textContent = '📱 TOUCH UI';
+      btn.onclick = () => {
+        STATE.forceShow = !STATE.forceShow;
+        syncMobileControls();
+      };
+      spawnBtn.parentElement.appendChild(btn);
+    }
+  });
+
+  window.PS6_MobileControls = {
+    show: () => { STATE.forceShow = true; syncMobileControls(); },
+    hide: () => { STATE.forceShow = false; syncMobileControls(); }
+  };
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: ACTION-TRIGGERED PLAYER ANIMATIONS ===== */
+(function () {
+  'use strict';
+
+  const PI = Math.PI;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * clamp(t, 0, 1);
+
+  const ANIM = {
+    rig: null,
+    phase: 0,
+    prevPos: new THREE.Vector3(),
+    hasPrevPos: false,
+    wasGrounded: true,
+    prevInVehicle: false,
+    prevInPlane: false,
+    actionPulse: 0,      // decays from 1 -> 0 when an action triggers (jump, enter, exit, attack, interact)
+    actionType: null,    // 'jump' | 'land' | 'enter' | 'exit' | 'attack' | 'interact'
+    landSquash: 0,
+    lastKeysDown: new Set()
+  };
+
+  function isKeyDown(code) {
+    if (window.KD && window.KD[code]) return true;
+    if (typeof keys !== 'undefined' && keys[code]) return true;
+    return false;
+  }
+
+  function triggerAction(type, strength = 1.0) {
+    ANIM.actionType = type;
+    ANIM.actionPulse = Math.max(ANIM.actionPulse, clamp(strength, 0.3, 1.25));
+  }
+
+  // Locate player body parts whether stored in `playerChar.J` or inferred from `playerChar.mesh`
+  function resolvePlayerRig() {
+    if (typeof playerChar === 'undefined' || !playerChar || !playerChar.mesh) return null;
+    if (ANIM.rig && ANIM.rig.root === playerChar.mesh) return ANIM.rig;
+
+    const root = playerChar.mesh;
+    const j = playerChar.J || {};
+
+    const rig = {
+      root,
+      hips: j.hips || j.pelvis || root,
+      torso: j.torso || j.chest || j.body || null,
+      head: j.head || null,
+      armL: j.armL || j.leftArm || null,
+      armR: j.armR || j.rightArm || null,
+      legL: j.legL || j.leftLeg || null,
+      legR: j.legR || j.rightLeg || null,
+      restPos: new Map(),
+      restRot: new Map(),
+      restScale: new Map()
+    };
+
+    root.updateWorldMatrix(true, true);
+    const rootPos = root.position;
+
+    // Fallback heuristic by size & position if `playerChar.J` doesn't expose all limbs
+    if (!rig.torso || !rig.armL || !rig.armR || !rig.legL || !rig.legR) {
+      const candidates = [];
+      root.traverse((obj) => {
+        if (obj === root || obj.name === 'shirtDetails' || obj.name === 'pantsDetails' || obj.name === 'shoeDetails' || obj.name === 'sleeveCuff') return;
+        if (obj.isMesh || obj.isGroup) {
+          const box = new THREE.Box3().setFromObject(obj);
+          if (box.isEmpty()) return;
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+          candidates.push({ obj, size, relY: center.y - rootPos.y, relX: center.x - rootPos.x });
+        }
+      });
+
+      for (const c of candidates) {
+        if (!rig.head && c.relY > 1.25 && c.size.y < 0.45 && c.size.x < 0.45) {
+          rig.head = c.obj;
+        } else if (!rig.torso && c.relY > 0.75 && c.size.x > 0.35 && c.size.y >= 0.35) {
+          rig.torso = c.obj;
+        } else if (c.size.y > 0.25 && c.size.y < 0.65 && c.size.x < 0.25) {
+          if (c.relY > 0.72) {
+            if (c.relX < -0.14 && !rig.armL) rig.armL = c.obj;
+            else if (c.relX > 0.14 && !rig.armR) rig.armR = c.obj;
+          } else if (c.relY <= 0.72) {
+            if (c.relX < -0.02 && !rig.legL) rig.legL = c.obj;
+            else if (c.relX >= -0.02 && !rig.legR) rig.legR = c.obj;
+          }
+        }
+      }
+    }
+
+    // Record baseline transforms so animations add deltas cleanly
+    [rig.hips, rig.torso, rig.head, rig.armL, rig.armR, rig.legL, rig.legR].filter(Boolean).forEach((part) => {
+      if (!rig.restPos.has(part)) {
+        rig.restPos.set(part, part.position.clone());
+        rig.restRot.set(part, part.rotation.clone());
+        rig.restScale.set(part, part.scale.clone());
+      }
+    });
+
+    ANIM.rig = rig;
+    return rig;
+  }
+
+  function resetPartToRest(rig, part) {
+    if (!part || !rig.restPos.has(part)) return;
+    part.position.copy(rig.restPos.get(part));
+    part.rotation.copy(rig.restRot.get(part));
+    part.scale.copy(rig.restScale.get(part));
+  }
+
+  function watchActionInputs() {
+    const actionKeys = [
+      { code: 'Space', type: 'jump', strength: 0.9 },
+      { code: 'KeyF', type: 'interact', strength: 0.8 },
+      { code: 'KeyE', type: 'interact', strength: 0.7 },
+      { code: 'KeyQ', type: 'attack', strength: 1.0 }
+    ];
+
+    for (const item of actionKeys) {
+      const down = isKeyDown(item.code);
+      if (down && !ANIM.lastKeysDown.has(item.code)) {
+        triggerAction(item.type, item.strength);
+      }
+      if (down) ANIM.lastKeysDown.add(item.code);
+      else ANIM.lastKeysDown.delete(item.code);
+    }
+  }
+
+  function updatePlayerAnimations(dt) {
+    const rig = resolvePlayerRig();
+    if (!rig || !rig.root) return;
+
+    watchActionInputs();
+
+    const pos = (playerChar.pos && playerChar.pos.isVector3) ? playerChar.pos : rig.root.position;
+    let horizSpeed = 0;
+    let vertVel = 0;
+
+    if (ANIM.hasPrevPos && dt > 0) {
+      const dx = pos.x - ANIM.prevPos.x;
+      const dy = pos.y - ANIM.prevPos.y;
+      const dz = pos.z - ANIM.prevPos.z;
+      horizSpeed = Math.hypot(dx, dz) / dt;
+      vertVel = dy / dt;
+    } else {
+      ANIM.hasPrevPos = true;
+    }
+    ANIM.prevPos.copy(pos);
+
+    const inVehicle = !!(typeof gameState !== 'undefined' && gameState.inVehicle);
+    const inPlane = !!(
+    window.PS6_ReadInPlane() ||
+    (window.PS6_Planes && Array.isArray(window.PS6_Planes.fleet) &&
+        !rig.root.visible && window.PS6_Planes.fleet.some((p) => p && p.mesh && p.mesh.position.distanceTo(pos) < 6))
+    );
+
+    if (inVehicle && !ANIM.prevInVehicle) triggerAction('enter', 0.85);
+    if (!inVehicle && ANIM.prevInVehicle) triggerAction('exit', 0.85);
+    if (inPlane && !ANIM.prevInPlane) triggerAction('enter', 1.0);
+    if (!inPlane && ANIM.prevInPlane) triggerAction('exit', 0.9);
+    ANIM.prevInVehicle = inVehicle;
+    ANIM.prevInPlane = inPlane;
+
+    const groundY = (typeof getTerrainHeight === 'function') ? Math.max(getTerrainHeight(pos.x, pos.z), 0) : 0;
+    const grounded = (pos.y - groundY) < 0.45 && Math.abs(vertVel) < 4.5;
+
+    if (!ANIM.wasGrounded && grounded && !inVehicle && !inPlane) {
+      ANIM.landSquash = 1.0;
+      triggerAction('land', 0.75);
+    }
+    ANIM.wasGrounded = grounded;
+
+    ANIM.actionPulse = Math.max(0, ANIM.actionPulse - dt * 2.8);
+    ANIM.landSquash = Math.max(0, ANIM.landSquash - dt * 4.5);
+
+    // Reset parts before applying blended pose
+    [rig.hips, rig.torso, rig.head, rig.armL, rig.armR, rig.legL, rig.legR].forEach((p) => resetPartToRest(rig, p));
+
+    const sprinting = isKeyDown('ShiftLeft') || isKeyDown('ShiftRight');
+    const moving = horizSpeed > 0.65 && !inVehicle && !inPlane;
+    const strideFreq = sprinting ? 14.5 : 9.5;
+
+    if (moving) {
+      ANIM.phase += dt * strideFreq * clamp(horizSpeed / (sprinting ? 11 : 5.5), 0.55, 1.45);
+    } else {
+      ANIM.phase += dt * 1.8; // subtle breathing idle
+    }
+
+    const p = ANIM.phase;
+    const swingAmp = moving ? (sprinting ? 0.95 : 0.62) : 0.04;
+    const legAmp = moving ? (sprinting ? 0.88 : 0.55) : 0.0;
+
+    // 1. Limbs: walk/sprint stride or airborne pose
+    if (inVehicle) {
+      const steer = (isKeyDown('KeyA') || isKeyDown('ArrowLeft') ? 1 : 0) - (isKeyDown('KeyD') || isKeyDown('ArrowRight') ? 1 : 0);
+      if (rig.armL) { rig.armL.rotation.x -= 0.75; rig.armL.rotation.z -= 0.25 + steer * 0.15; }
+      if (rig.armR) { rig.armR.rotation.x -= 0.75; rig.armR.rotation.z += 0.25 - steer * 0.15; }
+      if (rig.legL) { rig.legL.rotation.x -= 1.05; }
+      if (rig.legR) { rig.legR.rotation.x -= 1.05; }
+      if (rig.torso) { rig.torso.rotation.z += steer * 0.12; }
+    } else if (!grounded && !inPlane) {
+      // Jumping / falling pose
+      const airborneSwing = clamp(vertVel * 0.04, -0.45, 0.45);
+      if (rig.armL) { rig.armL.rotation.x -= 0.85 + airborneSwing; rig.armL.rotation.z += 0.35; }
+      if (rig.armR) { rig.armR.rotation.x -= 0.85 - airborneSwing; rig.armR.rotation.z -= 0.35; }
+      if (rig.legL) { rig.legL.rotation.x -= 0.65; }
+      if (rig.legR) { rig.legR.rotation.x += 0.35; }
+    } else {
+      if (rig.armL) {
+        rig.armL.rotation.x += Math.sin(p) * swingAmp;
+        rig.armL.rotation.z += Math.abs(Math.cos(p)) * 0.08;
+      }
+      if (rig.armR) {
+        rig.armR.rotation.x -= Math.sin(p) * swingAmp;
+        rig.armR.rotation.z -= Math.abs(Math.cos(p)) * 0.08;
+      }
+      if (rig.legL) rig.legL.rotation.x -= Math.sin(p) * legAmp;
+      if (rig.legR) rig.legR.rotation.x += Math.sin(p) * legAmp;
+    }
+
+    // 2. Torso & Hips: forward sprint lean, stride bob, and landing squash
+    const forwardLean = moving ? (sprinting ? 0.24 : 0.1) : 0.0;
+    const bobY = moving ? Math.abs(Math.sin(p)) * (sprinting ? 0.065 : 0.035) : Math.sin(p) * 0.012;
+    const squashScaleY = 1 - ANIM.landSquash * 0.14;
+    const squashScaleXZ = 1 + ANIM.landSquash * 0.1;
+
+    if (rig.hips) {
+      rig.hips.position.y += bobY;
+      rig.hips.scale.x *= squashScaleXZ;
+      rig.hips.scale.y *= squashScaleY;
+      rig.hips.scale.z *= squashScaleXZ;
+    }
+
+    if (rig.torso) {
+      rig.torso.rotation.x += forwardLean + ANIM.landSquash * 0.16;
+      rig.torso.rotation.y += moving ? Math.sin(p) * 0.1 : 0;
+    }
+
+    if (rig.head) {
+      rig.head.rotation.x -= forwardLean * 0.65;
+      rig.head.rotation.y += moving ? -Math.sin(p) * 0.06 : Math.sin(p * 0.5) * 0.05;
+    }
+
+    // 3. One-shot action pulse (punch/wave/interact snap)
+    if (ANIM.actionPulse > 0.001) {
+      const wave = Math.sin(ANIM.actionPulse * PI);
+      if (ANIM.actionType === 'attack' && rig.armR) {
+        rig.armR.rotation.x -= wave * 1.45;
+        if (rig.torso) rig.torso.rotation.y -= wave * 0.25;
+      } else if (ANIM.actionType === 'interact' && rig.armR) {
+        rig.armR.rotation.x -= wave * 0.9;
+        rig.armR.rotation.z -= wave * 0.35;
+      } else if ((ANIM.actionType === 'jump' || ANIM.actionType === 'enter' || ANIM.actionType === 'exit') && rig.armL && rig.armR) {
+        rig.armL.rotation.x -= wave * 0.65;
+        rig.armR.rotation.x -= wave * 0.65;
+      }
+    }
+  }
+
+  // Listen for mouse clicks in-game as an attack/action trigger when not clicking UI buttons
+  window.addEventListener('pointerdown', (e) => {
+    if (typeof isGameStarted !== 'undefined' && !isGameStarted) return;
+    if (e.button === 0 && !e.target.closest('button, input, select, #ps6-mobile-hud')) {
+      triggerAction('attack', 0.85);
+    }
+  }, { passive: true });
+
+  const prevRender = window.VH_render;
+  let lastT = performance.now();
+  window.VH_render = function () {
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
+    lastT = now;
+
+    if (typeof isGameStarted !== 'undefined' && isGameStarted && !window.VH_PAUSED) {
+      updatePlayerAnimations(dt);
+    }
+
+    if (typeof prevRender === 'function') {
+      prevRender();
+    } else if (typeof renderer !== 'undefined' && typeof scene !== 'undefined' && typeof camera !== 'undefined') {
+      renderer.render(scene, camera);
+    }
+  };
+
+  window.PS6_PlayerAnim = {
+    triggerAction,
+    refreshRig: () => { ANIM.rig = null; resolvePlayerRig(); }
+  };
+})();
+</script>
+
+<script>
+/* ===== PROJECT SIX: WINTER & WORLD EXPANSION PACK ===== */
+(function () {
+  'use strict';
+
+  const PI = Math.PI;
+  const V3 = THREE.Vector3;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  const EXP = {
+    snowMode: 'auto', // 'auto' | 'on' | 'off'
+    snowApplied: false,
+    worldGroup: null,
+    snowPropsGroup: null,
+    ferrisWheel: null,
+    lighthouseBeam: null,
+    heli: null,
+    pilotingHeli: false,
+    heliVel: new V3(),
+    heliYaw: 0,
+    nitroCharge: 100,
+    trails: [],
+    trailIdx: 0,
+    hudEl: null,
+    nightLights: []
+  };
+
+  function isSnowActive() {
+    if (EXP.snowMode === 'on') return true;
+    if (EXP.snowMode === 'off') return false;
+    const d = (window.PS6_Events && window.PS6_Events.getActiveDate)
+      ? window.PS6_Events.getActiveDate()
+      : { month: new Date().getMonth() + 1 };
+    return d.month === 12;
+  }
+
+  /* ------------------------------------------------------------------
+   * 1. DEEP GRASS, TERRAIN & FOLIAGE SNOW SYSTEM
+   * ------------------------------------------------------------------ */
+  function tintColorToSnow(color, amount = 0.85) {
+    if (!color) return;
+    if (!color._ps6Orig) color._ps6Orig = color.clone();
+    color.copy(color._ps6Orig).lerp(new THREE.Color(0xf4f9ff), amount);
+  }
+
+  function restoreColorFromSnow(color) {
+    if (color && color._ps6Orig) {
+      color.copy(color._ps6Orig);
+    }
+  }
+
+  function updateGrassAndTerrainSnow() {
+    if (typeof scene === 'undefined' || !scene) return;
+    const active = isSnowActive();
+    if (active === EXP.snowApplied) return;
+    EXP.snowApplied = active;
+
+    scene.traverse((obj) => {
+      if (!obj.isMesh && !obj.isInstancedMesh) return;
+      if (obj === window.waterMesh) return;
+
+      // 1. InstancedMesh grass blades, shrubs, and foliage
+      if (obj.isInstancedMesh) {
+        if (obj.instanceColor) {
+          const count = obj.count || 0;
+          if (!obj._ps6OrigInstColors) {
+            obj._ps6OrigInstColors = new Float32Array(obj.instanceColor.array);
+          }
+          const arr = obj.instanceColor.array;
+          const orig = obj._ps6OrigInstColors;
+          for (let i = 0; i < count * 3; i += 3) {
+            if (active) {
+              arr[i]     = orig[i]     * 0.18 + 0.82 * 0.94;
+              arr[i + 1] = orig[i + 1] * 0.18 + 0.82 * 0.97;
+              arr[i + 2] = orig[i + 2] * 0.18 + 0.82 * 1.00;
+            } else {
+              arr[i]     = orig[i];
+              arr[i + 1] = orig[i + 1];
+              arr[i + 2] = orig[i + 2];
+            }
+          }
+          obj.instanceColor.needsUpdate = true;
+        }
+      }
+
+      // 2. Vertex-colored terrain meshes (grass/sand/hills)
+      const geo = obj.geometry;
+      if (geo && geo.attributes && geo.attributes.color) {
+        const colAttr = geo.attributes.color;
+        if (!geo._ps6OrigVertColors) {
+          geo._ps6OrigVertColors = new Float32Array(colAttr.array);
+        }
+        const arr = colAttr.array;
+        const orig = geo._ps6OrigVertColors;
+        const posAttr = geo.attributes.position;
+
+        for (let i = 0; i < arr.length; i += 3) {
+          if (active) {
+            const r = orig[i], g = orig[i + 1], b = orig[i + 2];
+            const vy = posAttr ? posAttr.getY(i / 3) : 1;
+            // Whiten greenish grass, sandy beaches, and hills above waterline
+            const isGrassOrLand = (g >= r * 0.85 && vy > -0.3) || vy > 0.25;
+            const blend = isGrassOrLand ? 0.86 : 0.45;
+            arr[i]     = r * (1 - blend) + 0.94 * blend;
+            arr[i + 1] = g * (1 - blend) + 0.97 * blend;
+            arr[i + 2] = b * (1 - blend) + 1.00 * blend;
+          } else {
+            arr[i]     = orig[i];
+            arr[i + 1] = orig[i + 1];
+            arr[i + 2] = orig[i + 2];
+          }
+        }
+        colAttr.needsUpdate = true;
+      }
+
+      // 3. Standard materials on grass patches, terrain chunks, palm fronds, and flat roofs
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach((m) => {
+        if (!m || !m.color) return;
+        const hsl = {};
+        m.color.getHSL(hsl);
+        const isGreenGrassOrLeaf = hsl.h >= 0.18 && hsl.h <= 0.44 && hsl.s > 0.18;
+        const isWarmSand = hsl.h >= 0.08 && hsl.h < 0.18 && hsl.l > 0.45;
+
+        if (active) {
+          if (isGreenGrassOrLeaf) {
+            tintColorToSnow(m.color, 0.86);
+            if (typeof m.roughness === 'number') {
+              if (m._ps6OrigRough == null) m._ps6OrigRough = m.roughness;
+              m.roughness = 0.42;
+            }
+          } else if (isWarmSand) {
+            tintColorToSnow(m.color, 0.78);
+          }
+        } else {
+          restoreColorFromSnow(m.color);
+          if (m._ps6OrigRough != null) m.roughness = m._ps6OrigRough;
+        }
+      });
+    });
+
+    if (EXP.snowPropsGroup) {
+      EXP.snowPropsGroup.visible = active;
+    }
+
+    // Sync with calendar snow particles if present
+    if (window.PS6_Events && EXP.snowMode !== 'auto') {
+      const cur = window.PS6_Events.getActiveDate();
+      if (EXP.snowMode === 'on' && cur.month !== 12) {
+        window.PS6_Events.setTestDate(cur.year || 2026, 12, cur.day || 6);
+      } else if (EXP.snowMode === 'off' && cur.month === 12) {
+        window.PS6_Events.setTestDate(cur.year || 2026, 7, 15);
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 2. WORLD LANDMARKS, HELICOPTER, FERRIS WHEEL & WINTER PROPS
+   * ------------------------------------------------------------------ */
+  function buildExpansionLandmarks() {
+    if (EXP.worldGroup || typeof scene === 'undefined' || !scene) return;
+
+    const g = new THREE.Group();
+    g.name = 'PS6_ExpansionLandmarks';
+    g.userData.v9keep = true;
+
+    // A. Coastal Lighthouse + Rotating Beam
+    const lhX = 165, lhZ = 165;
+    const lhY = typeof getTerrainHeight === 'function' ? Math.max(getTerrainHeight(lhX, lhZ), 0) : 0;
+    const lhGroup = new THREE.Group();
+    lhGroup.position.set(lhX, lhY, lhZ);
+
+    const tower = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.2, 4.2, 26, 16),
+      new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 })
+    );
+    tower.position.y = 13;
+    tower.castShadow = true;
+    lhGroup.add(tower);
+
+    const stripe = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.85, 3.35, 7, 16),
+      new THREE.MeshStandardMaterial({ color: 0xff2a85, roughness: 0.4 })
+    );
+    stripe.position.y = 14;
+    lhGroup.add(stripe);
+
+    const lantern = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.1, 2.1, 3.2, 12),
+      new THREE.MeshBasicMaterial({ color: 0xfef08a })
+    );
+    lantern.position.y = 27.5;
+    lhGroup.add(lantern);
+
+    const beamPivot = new THREE.Group();
+    beamPivot.position.y = 27.5;
+    const beamCone = new THREE.Mesh(
+      new THREE.ConeGeometry(8, 75, 16, 1, true).rotateX(PI / 2),
+      new THREE.MeshBasicMaterial({
+        color: 0xfef9c3,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    beamCone.position.z = 38;
+    beamPivot.add(beamCone);
+    lhGroup.add(beamPivot);
+    EXP.lighthouseBeam = beamPivot;
+    g.add(lhGroup);
+
+    // B. Beach Pier & Neon Ferris Wheel
+    const fwX = -115, fwZ = 145;
+    const fwY = typeof getTerrainHeight === 'function' ? Math.max(getTerrainHeight(fwX, fwZ), 0) : 0;
+    const fwGroup = new THREE.Group();
+    fwGroup.position.set(fwX, fwY, fwZ);
+
+    const legMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.7, roughness: 0.3 });
+    for (const s of [-1, 1]) {
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.7, 22, 10), legMat);
+      leg.position.set(s * 3.2, 10, 0);
+      leg.rotation.z = s * 0.14;
+      fwGroup.add(leg);
+    }
+
+    const wheel = new THREE.Group();
+    wheel.position.set(0, 19, 0);
+    const rim = new THREE.Mesh(
+      new THREE.TorusGeometry(13.5, 0.35, 10, 32),
+      new THREE.MeshBasicMaterial({ color: 0x00f5d4 })
+    );
+    wheel.add(rim);
+
+    const innerRim = new THREE.Mesh(
+      new THREE.TorusGeometry(8.5, 0.22, 8, 24),
+      new THREE.MeshBasicMaterial({ color: 0xff2a85 })
+    );
+    wheel.add(innerRim);
+
+    const cabinColors = [0xfacc15, 0x38bdf8, 0xff2a85, 0x4ade80];
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * PI * 2;
+      const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.16, 27, 0.16), legMat);
+      spoke.rotation.z = a;
+      wheel.add(spoke);
+
+      const pod = new THREE.Mesh(
+        new THREE.BoxGeometry(1.7, 1.5, 2.2),
+        new THREE.MeshStandardMaterial({ color: cabinColors[i % cabinColors.length], roughness: 0.3 })
+      );
+      pod.position.set(Math.cos(a) * 13.5, Math.sin(a) * 13.5, 0);
+      pod.userData.isPod = true;
+      wheel.add(pod);
+    }
+    fwGroup.add(wheel);
+    EXP.ferrisWheel = wheel;
+    g.add(fwGroup);
+
+    // C. Helipad & Flyable Twin-Rotor Helicopter
+    const hpX = 48, hpZ = -38;
+    const hpY = typeof getTerrainHeight === 'function' ? Math.max(getTerrainHeight(hpX, hpZ), 0) : 0;
+    const pad = new THREE.Mesh(
+      new THREE.CylinderGeometry(9.5, 10, 0.35, 24),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 })
+    );
+    pad.position.set(hpX, hpY + 0.18, hpZ);
+    pad.receiveShadow = true;
+    g.add(pad);
+
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(6.8, 7.6, 24).rotateX(-PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide })
+    );
+    ring.position.set(hpX, hpY + 0.37, hpZ);
+    g.add(ring);
+
+    const heli = new THREE.Group();
+    heli.position.set(hpX, hpY + 1.35, hpZ);
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.65, roughness: 0.25 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0xff2a85, metalness: 0.4, roughness: 0.3 });
+
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.8, 4.8), bodyMat);
+    cabin.castShadow = true;
+    heli.add(cabin);
+
+    const glass = new THREE.Mesh(
+      new THREE.BoxGeometry(2.25, 1.15, 1.8),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.9, roughness: 0.1 })
+    );
+    glass.position.set(0, 0.2, 1.8);
+    heli.add(glass);
+
+    const boom = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.55, 5.2), trimMat);
+    boom.position.set(0, 0.3, -4.4);
+    heli.add(boom);
+
+    const rotor = new THREE.Mesh(
+      new THREE.BoxGeometry(10.5, 0.08, 0.35),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.7 })
+    );
+    rotor.position.set(0, 1.25, 0);
+    heli.add(rotor);
+    heli.userData.rotor = rotor;
+
+    const tailRotor = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 2.1, 0.22),
+      new THREE.MeshStandardMaterial({ color: 0xfacc15 })
+    );
+    tailRotor.position.set(0.35, 0.4, -6.8);
+    heli.add(tailRotor);
+    heli.userData.tailRotor = tailRotor;
+
+    g.add(heli);
+    EXP.heli = heli;
+
+    // D. Winter Snowmen & Holiday Pines (shown whenever snow is active)
+    const winterGroup = new THREE.Group();
+    winterGroup.name = 'PS6_WinterDecor';
+    const snowMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.65 });
+    const pineMat = new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.8 });
+    const carrotMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+
+    const spots = [
+      [12, 26], [-18, 34], [32, 18], [-35, -14], [62, 42], [-64, 52], [18, -48]
+    ];
+    spots.forEach(([sx, sz], idx) => {
+      const sy = typeof getTerrainHeight === 'function' ? Math.max(getTerrainHeight(sx, sz), 0) : 0;
+      if (idx % 2 === 0) {
+        // Snowman
+        const sm = new THREE.Group();
+        sm.position.set(sx, sy, sz);
+        const b1 = new THREE.Mesh(new THREE.SphereGeometry(0.75, 12, 10), snowMat);
+        b1.position.y = 0.65;
+        const b2 = new THREE.Mesh(new THREE.SphereGeometry(0.52, 12, 10), snowMat);
+        b2.position.y = 1.65;
+        const b3 = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 10), snowMat);
+        b3.position.y = 2.38;
+        const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.35, 8).rotateX(PI / 2), carrotMat);
+        nose.position.set(0, 2.38, 0.42);
+        sm.add(b1, b2, b3, nose);
+        winterGroup.add(sm);
+      } else {
+        // Snowy Pine Tree
+        const tree = new THREE.Group();
+        tree.position.set(sx, sy, sz);
+        for (let tier = 0; tier < 3; tier++) {
+          const cone = new THREE.Mesh(new THREE.ConeGeometry(2.2 - tier * 0.45, 2.8, 10), pineMat);
+          cone.position.y = 1.8 + tier * 1.5;
+          const cap = new THREE.Mesh(new THREE.ConeGeometry(1.7 - tier * 0.38, 1.1, 10), snowMat);
+          cap.position.y = 2.55 + tier * 1.5;
+          tree.add(cone, cap);
+        }
+        winterGroup.add(tree);
+      }
+    });
+
+    winterGroup.visible = isSnowActive();
+    g.add(winterGroup);
+    EXP.snowPropsGroup = winterGroup;
+
+    // E. Tire & Footstep Snow Trails Pool
+    const trailGeo = new THREE.PlaneGeometry(0.65, 0.65).rotateX(-PI / 2);
+    const trailMat = new THREE.MeshBasicMaterial({
+      color: 0xcbd5e1,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false
+    });
+    for (let i = 0; i < 80; i++) {
+      const m = new THREE.Mesh(trailGeo, trailMat);
+      m.visible = false;
+      g.add(m);
+      EXP.trails.push(m);
+    }
+
+    scene.add(g);
+    EXP.worldGroup = g;
+  }
+
+  /* ------------------------------------------------------------------
+   * 3. NITRO BOOST, HELICOPTER FLIGHT, SNOW TRAILS & TELEMETRY HUD
+   * ------------------------------------------------------------------ */
+  function ensureTelemetryHUD() {
+    if (EXP.hudEl) return EXP.hudEl;
+    const el = document.createElement('div');
+    el.id = 'ps6-telemetry-hud';
+    el.style.cssText = [
+      'position:fixed',
+      'bottom:18px',
+      'left:50%',
+      'transform:translateX(-50%)',
+      'z-index:9985',
+      'pointer-events:none',
+      'display:flex',
+      'gap:14px',
+      'align-items:center',
+      'padding:6px 16px',
+      'border-radius:999px',
+      'background:rgba(15,23,42,0.72)',
+      'border:1px solid rgba(255,255,255,0.18)',
+      'color:#f8fafc',
+      'font-size:12px',
+      'font-weight:800',
+      'letter-spacing:0.05em',
+      'backdrop-filter:blur(6px)'
+    ].join(';');
+    document.body.appendChild(el);
+    EXP.hudEl = el;
+    return el;
+  }
+
+  function keyDown(code) {
+    if (window.KD && window.KD[code]) return true;
+    if (typeof keys !== 'undefined' && keys[code]) return true;
+    return false;
+  }
+
+  function updateExpansionSystems(dt, elapsed) {
+    updateGrassAndTerrainSnow();
+    buildExpansionLandmarks();
+
+    if (EXP.lighthouseBeam) {
+      EXP.lighthouseBeam.rotation.y += dt * 0.85;
+    }
+
+    if (EXP.ferrisWheel) {
+      EXP.ferrisWheel.rotation.z += dt * 0.22;
+      EXP.ferrisWheel.children.forEach((c) => {
+        if (c.userData && c.userData.isPod) {
+          c.rotation.z = -EXP.ferrisWheel.rotation.z;
+        }
+      });
+    }
+
+    // Helicopter animation & piloting
+    if (EXP.heli) {
+      const spinRate = EXP.pilotingHeli ? 34 : 3.5;
+      if (EXP.heli.userData.rotor) EXP.heli.userData.rotor.rotation.y += dt * spinRate;
+      if (EXP.heli.userData.tailRotor) EXP.heli.userData.tailRotor.rotation.x += dt * spinRate * 1.4;
+
+      if (EXP.pilotingHeli) {
+        const lift = (keyDown('Space') || keyDown('ShiftLeft') ? 1 : 0) - (keyDown('ControlLeft') ? 1 : 0);
+        const fwdIn = (keyDown('KeyW') || keyDown('ArrowUp') ? 1 : 0) - (keyDown('KeyS') || keyDown('ArrowDown') ? 1 : 0);
+        const yawIn = (keyDown('KeyA') || keyDown('ArrowLeft') ? 1 : 0) - (keyDown('KeyD') || keyDown('ArrowRight') ? 1 : 0);
+
+        EXP.heliYaw += yawIn * 1.65 * dt;
+        const fwd = new V3(Math.sin(EXP.heliYaw), 0, Math.cos(EXP.heliYaw));
+
+        EXP.heliVel.y += (lift * 16 - 3.2) * dt;
+        EXP.heliVel.x += fwd.x * fwdIn * 28 * dt;
+        EXP.heliVel.z += fwd.z * fwdIn * 28 * dt;
+        EXP.heliVel.multiplyScalar(Math.pow(0.28, dt));
+
+        EXP.heli.position.addScaledVector(EXP.heliVel, dt);
+        const floorY = (typeof getTerrainHeight === 'function' ? Math.max(getTerrainHeight(EXP.heli.position.x, EXP.heli.position.z), 0) : 0) + 1.15;
+        if (EXP.heli.position.y < floorY) {
+          EXP.heli.position.y = floorY;
+          EXP.heliVel.y = Math.max(0, EXP.heliVel.y);
+        }
+
+        EXP.heli.rotation.set(fwdIn * 0.18, EXP.heliYaw, -yawIn * 0.22);
+
+        if (typeof playerChar !== 'undefined') {
+          playerChar.pos.copy(EXP.heli.position);
+          if (playerChar.mesh) playerChar.mesh.visible = false;
+        }
+        if (typeof camera !== 'undefined') {
+          const camTarget = EXP.heli.position.clone().addScaledVector(fwd, -16).add(new V3(0, 6.5, 0));
+          camera.position.lerp(camTarget, Math.min(1, dt * 7));
+          camera.lookAt(EXP.heli.position.clone().addScaledVector(fwd, 12));
+        }
+      }
+    }
+
+    // Car Nitro Boost (`Shift`)
+    const car = (typeof gameState !== 'undefined') ? gameState.inVehicle : null;
+    if (car && car.mesh) {
+      const boosting = (keyDown('ShiftLeft') || keyDown('ShiftRight')) && EXP.nitroCharge > 4 && Math.abs(car.speed || 0) > 2;
+      if (boosting) {
+        EXP.nitroCharge = Math.max(0, EXP.nitroCharge - dt * 32);
+        car.speed = (car.speed || 0) + 26 * dt;
+        if (typeof camera !== 'undefined') {
+          camera.fov = THREE.MathUtils.lerp(camera.fov, 82, dt * 6);
+          camera.updateProjectionMatrix();
+        }
+      } else {
+        EXP.nitroCharge = Math.min(100, EXP.nitroCharge + dt * 14);
+        if (typeof camera !== 'undefined' && Math.abs(camera.fov - 65) > 0.2) {
+          camera.fov = THREE.MathUtils.lerp(camera.fov, 65, dt * 5);
+          camera.updateProjectionMatrix();
+        }
+      }
+    }
+
+    // Leave snow tracks when walking or driving on snowy ground
+    if (isSnowActive() && EXP.trails.length > 0) {
+      const activePos = car ? car.pos : (typeof playerChar !== 'undefined' ? playerChar.pos : null);
+      if (activePos && Math.random() < 0.35) {
+        const gy = typeof getTerrainHeight === 'function' ? getTerrainHeight(activePos.x, activePos.z) : 0;
+        if (gy > 0.1 && Math.abs(activePos.y - gy) < 2.2) {
+          const t = EXP.trails[EXP.trailIdx % EXP.trails.length];
+          EXP.trailIdx++;
+          t.visible = true;
+          t.position.set(activePos.x, gy + 0.06, activePos.z);
+          t.scale.setScalar(car ? 1.8 : 0.75);
+        }
+      }
+    }
+
+    // Telemetry HUD (Speed, Altitude, Nitro, Snow status)
+    const hud = ensureTelemetryHUD();
+    const started = typeof isGameStarted !== 'undefined' && !!isGameStarted;
+    hud.style.display = started ? 'flex' : 'none';
+    if (started) {
+      const p = (typeof playerEntity !== 'undefined' && playerEntity.getPosition)
+        ? playerEntity.getPosition()
+        : new V3();
+      const spdKmh = car ? Math.round(Math.abs(car.speed || 0) * 3.6) : (EXP.pilotingHeli ? Math.round(EXP.heliVel.length() * 3.6) : 0);
+      const altM = Math.max(0, Math.round(p.y));
+      const snowTag = isSnowActive() ? '❄️ SNOWY GRASS' : '🌴 TROPICAL';
+      hud.innerHTML = [
+        `<span>${snowTag}</span>`,
+        `<span>⚡ ${spdKmh} KM/H</span>`,
+        `<span>🛫 ALT ${altM}M</span>`,
+        car ? `<span>🔥 NITRO ${Math.round(EXP.nitroCharge)}%</span>` : (EXP.pilotingHeli ? `<span>🚁 HELI ACTIVE</span>` : `<span>⌨️ [R] UNSTUCK</span>`)
+      ].join('');
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 4. HOTKEYS: [F] HELI BOARD/EXIT, [R] FLIP/UNSTUCK VEHICLE
+   * ------------------------------------------------------------------ */
+  window.addEventListener('keydown', (e) => {
+    if (typeof isGameStarted === 'undefined' || !isGameStarted) return;
+    if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+
+    // Flip / unstuck car with R
+    if (e.code === 'KeyR' && !e.repeat) {
+      const car = (typeof gameState !== 'undefined') ? gameState.inVehicle : null;
+      if (car && car.mesh) {
+        car.pos.y += 1.6;
+        car.mesh.rotation.x = 0;
+        car.mesh.rotation.z = 0;
+        if (typeof showToast === 'function') showToast('VEHICLE RECOVERED');
+      }
+    }
+
+    // Board or exit the expansion helicopter with F
+    if (e.code === 'KeyF' && !e.repeat && EXP.heli) {
+      if (EXP.pilotingHeli) {
+        EXP.pilotingHeli = false;
+        if (typeof playerChar !== 'undefined') {
+          playerChar.pos.set(EXP.heli.position.x + 3.2, EXP.heli.position.y, EXP.heli.position.z);
+          if (playerChar.mesh) {
+            playerChar.mesh.position.copy(playerChar.pos);
+            playerChar.mesh.visible = true;
+          }
+        }
+        if (typeof showToast === 'function') showToast('EXITED HELICOPTER');
+        e.stopImmediatePropagation();
+      } else if (typeof playerChar !== 'undefined' && playerChar.pos.distanceTo(EXP.heli.position) < 9) {
+        EXP.pilotingHeli = true;
+        EXP.heliYaw = EXP.heli.rotation.y;
+        if (typeof showToast === 'function') showToast('PILOTING HELI · Space Lift · Ctrl Descend · WASD Fly · F Exit');
+        e.stopImmediatePropagation();
+      }
+    }
+  }, true);
+
+  const prevRender = window.VH_render;
+  let prevT = performance.now();
+  window.VH_render = function () {
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - prevT) / 1000));
+    prevT = now;
+
+    if (typeof scene !== 'undefined' && scene && !window.VH_PAUSED) {
+      updateExpansionSystems(dt, now / 1000);
+    }
+
+    if (typeof prevRender === 'function') {
+      prevRender();
+    } else if (typeof renderer !== 'undefined' && typeof scene !== 'undefined' && typeof camera !== 'undefined') {
+      renderer.render(scene, camera);
+    }
+  };
+
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      updateGrassAndTerrainSnow();
+      buildExpansionLandmarks();
+
+      // Add a Snow Toggle button to the top HUD bar
+      const spawnBtn = document.getElementById('btn-spawn-car');
+      if (spawnBtn && spawnBtn.parentElement && !document.getElementById('btn-snow-toggle')) {
+        const btn = document.createElement('button');
+        btn.id = 'btn-snow-toggle';
+        btn.className = 'hud-glass hover:bg-white/10 text-xs font-bold px-3 py-1.5 rounded-xl transition cursor-pointer text-cyan-200';
+        btn.textContent = '❄️ SNOW: AUTO';
+        btn.onclick = () => {
+          EXP.snowMode = EXP.snowMode === 'auto' ? 'on' : (EXP.snowMode === 'on' ? 'off' : 'auto');
+          btn.textContent = `❄️ SNOW: ${EXP.snowMode.toUpperCase()}`;
+          EXP.snowApplied = !isSnowActive();
+          updateGrassAndTerrainSnow();
+        };
+        spawnBtn.parentElement.appendChild(btn);
+      }
+    }, 700);
+  });
+
+  window.PS6_Expansion = {
+    setSnowMode: (mode) => {
+      EXP.snowMode = mode;
+      EXP.snowApplied = !isSnowActive();
+      updateGrassAndTerrainSnow();
+    },
+    isSnowActive
+  };
+})();
+</script>
+<script>
+/* ===== PROJECT SIX: FIX 'inPlane' BEFORE INITIALIZATION ===== */
+(function () {
+  'use strict';
+
+  window.PS6_ReadInPlane = function () {
+    try {
+      if (typeof window.inPlane !== 'undefined') return !!window.inPlane;
+      if (typeof inPlane !== 'undefined') return !!inPlane;
+    } catch (_) {
+      // Avoid Temporal Dead Zone ReferenceError if `let`/`const inPlane` is not yet initialized
+    }
+    return false;
+  };
+})();
+</script>
 </body>
 </html>
