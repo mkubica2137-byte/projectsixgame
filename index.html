@@ -2683,12 +2683,28 @@ function drawMap(){if(!mapOpen)return;requestAnimationFrame(drawMap);const c=mx;
 function toggleMap(on){if(!isGameStarted||paused)return;mapOpen=on===undefined?!mapOpen:on;updPause();$('vh-map').style.display=mapOpen?'flex':'none';if(mapOpen){if(!base){buildBase();}const p=playerEntity.getPosition();view.x=p.x;view.z=p.z;view.k=.2;if(document.pointerLockElement)document.exitPointerLock();drawMap();}}
 
 /* ---------------- PAUSE MENU ---------------- */
-function setPause(on){if(!isGameStarted||on===paused)return;if(mapOpen&&on){toggleMap(false);return;}paused=on;updPause();$('vh-pause').style.display=on?'flex':'none';if(on&&document.pointerLockElement)document.exitPointerLock();
-  if(!on&&cameraMode===3)document.body.requestPointerLock?.();}
+function setPause(on) {
+    if (!isGameStarted || on === paused) return;
+    if (mapOpen && on) { toggleMap(false); return; }
+    paused = on;
+    updPause();
+    $('vh-pause').style.display = on ? 'flex' : 'none';
+
+    // Start/stop GTA-style ambient pause music
+    if (on) PauseMusic.start();
+    else PauseMusic.stop();
+
+    if (on && document.pointerLockElement) document.exitPointerLock();
+    if (!on && cameraMode === 3) document.body.requestPointerLock?.();
+}
 function wirePause(){const P=$('vh-pause');
   P.addEventListener('click',e=>{const a=e.target.dataset.a;if(!a)return;if(a==='resume')setPause(false);if(a==='quit')location.reload();if(a==='set')$('pm-set').classList.toggle('hidden');if(a==='ctl')$('pm-ctl').classList.toggle('hidden');});
   const bind=(id,f)=>$(id).addEventListener('input',e=>f(e.target));bind('s-master',e=>S.master=e.value/100);bind('s-radio',e=>S.radio=e.value/100);bind('s-sfx',e=>S.sfx=e.value/100);
   bind('s-ao',e=>S.ao=e.checked);bind('s-bloom',e=>S.bloom=e.checked);
+  bind('s-master', e => {
+    S.master = e.value / 100;
+    PauseMusic.setVolume(S.master);
+  }); 
   $('s-res').addEventListener('input',e=>{const r=e.target.value/100;renderer.setPixelRatio(Math.min(devicePixelRatio,2)*r);renderer.setSize(innerWidth,innerHeight);if(composer)composer.setPixelRatio?.(Math.min(devicePixelRatio,2)*r);});
   $('s-shadow').addEventListener('input',e=>{const s=+e.target.value;sunLight.shadow.mapSize.set(s,s);if(sunLight.shadow.map){sunLight.shadow.map.dispose();sunLight.shadow.map=null;}});}
 
@@ -6955,5 +6971,155 @@ async function ensureGLTFLoader() {
   };
 })();
 </script>
+
+/* ---------------- GTA V / VI STYLE PAUSE MENU AMBIENT SYNTH ---------------- */
+const PauseMusic = (() => {
+    let ctx = null, masterGain = null, isPlaying = false, stepTimer = null, step = 0;
+
+    // Moody Miami/Vice minor-9th chord progression (Dm9 -> Bbmaj9 -> Gm9 -> Am7)
+    const chords = [
+        [146.83, 174.61, 220.00, 261.63, 329.63], // Dm9
+        [116.54, 146.83, 174.61, 220.00, 261.63], // Bbmaj9
+        [98.00,  116.54, 146.83, 174.61, 220.00], // Gm9
+        [110.00, 130.81, 164.81, 196.00, 246.94]  // Am9
+    ];
+    // Shimmering top-line arpeggio notes (D minor pentatonic / Dorian)
+    const arpNotes = [587.33, 659.25, 698.46, 880.00, 659.25, 523.25, 587.33, 440.00];
+
+    function init() {
+        if (ctx) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        ctx = (window.AU && AU.ctx) || new AudioCtx();
+
+        masterGain = ctx.createGain();
+        masterGain.gain.value = 0.0001;
+
+        // Stereo tape-style echo delay (classic GTA V menu atmosphere)
+        const delay = ctx.createDelay(1.0);
+        delay.delayTime.value = 0.42;
+        const feedback = ctx.createGain();
+        feedback.gain.value = 0.45;
+        const delayFilter = ctx.createBiquadFilter();
+        delayFilter.type = 'lowpass';
+        delayFilter.frequency.value = 1400;
+
+        delay.connect(delayFilter);
+        delayFilter.connect(feedback);
+        feedback.connect(delay);
+        delayFilter.connect(masterGain);
+
+        masterGain.connect(ctx.destination);
+        PauseMusic._delay = delay;
+    }
+
+    function playPadChord(freqs, duration) {
+        const now = ctx.currentTime;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(380, now);
+        filter.frequency.exponentialRampToValueAtTime(950, now + duration * 0.5);
+        filter.frequency.exponentialRampToValueAtTime(340, now + duration);
+
+        const padGain = ctx.createGain();
+        padGain.gain.setValueAtTime(0.0001, now);
+        padGain.gain.linearRampToValueAtTime(0.11, now + 1.2);
+        padGain.gain.setValueAtTime(0.11, now + duration - 1.4);
+        padGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+        filter.connect(padGain);
+        padGain.connect(masterGain);
+        padGain.connect(PauseMusic._delay);
+
+        freqs.forEach((f, idx) => {
+            const osc = ctx.createOscillator();
+            osc.type = idx % 2 === 0 ? 'sawtooth' : 'triangle';
+            osc.frequency.setValueAtTime(f, now);
+            // Warm analog detune spread
+            osc.detune.setValueAtTime((idx - 2) * 7, now);
+            osc.connect(filter);
+            osc.start(now);
+            osc.stop(now + duration + 0.1);
+        });
+    }
+
+    function playPulseAndArp(stepIdx) {
+        const now = ctx.currentTime;
+        const chord = chords[Math.floor(stepIdx / 8) % chords.length];
+
+        // 1. Deep analog sub-bass pulse every 2 steps
+        if (stepIdx % 2 === 0) {
+            const sub = ctx.createOscillator();
+            const subGain = ctx.createGain();
+            sub.type = 'sine';
+            sub.frequency.setValueAtTime(chord[0] * 0.5, now);
+
+            subGain.gain.setValueAtTime(0.001, now);
+            subGain.gain.linearRampToValueAtTime(0.18, now + 0.04);
+            subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+
+            sub.connect(subGain);
+            subGain.connect(masterGain);
+            sub.start(now);
+            sub.stop(now + 0.6);
+        }
+
+        // 2. Plucky synth bell arpeggio
+        const bell = ctx.createOscillator();
+        const bellGain = ctx.createGain();
+        bell.type = 'triangle';
+        bell.frequency.setValueAtTime(arpNotes[stepIdx % arpNotes.length], now);
+
+        bellGain.gain.setValueAtTime(0.0001, now);
+        bellGain.gain.linearRampToValueAtTime(0.045, now + 0.02);
+        bellGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+
+        bell.connect(bellGain);
+        bellGain.connect(masterGain);
+        bellGain.connect(PauseMusic._delay);
+        bell.start(now);
+        bell.stop(now + 0.42);
+    }
+
+    return {
+        start() {
+            init();
+            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            if (isPlaying) return;
+            isPlaying = true;
+            step = 0;
+
+            const vol = (window.VH_S ? window.VH_S.master * 0.85 : 0.75);
+            masterGain.gain.cancelScheduledValues(ctx.currentTime);
+            masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), ctx.currentTime);
+            masterGain.gain.linearRampToValueAtTime(vol, ctx.currentTime + 0.8);
+
+            const tick = () => {
+                if (!isPlaying) return;
+                if (step % 8 === 0) {
+                    const chord = chords[Math.floor(step / 8) % chords.length];
+                    playPadChord(chord, 3.6);
+                }
+                playPulseAndArp(step);
+                step++;
+                stepTimer = setTimeout(tick, 440); // ~68 BPM atmospheric tempo
+            };
+            tick();
+        },
+        stop() {
+            if (!isPlaying || !ctx) return;
+            isPlaying = false;
+            clearTimeout(stepTimer);
+            masterGain.gain.cancelScheduledValues(ctx.currentTime);
+            masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), ctx.currentTime);
+            masterGain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.45);
+        },
+        setVolume(v) {
+            if (masterGain && ctx && isPlaying) {
+                masterGain.gain.setTargetAtTime(v * 0.85, ctx.currentTime, 0.1);
+            }
+        }
+    };
+})();
+<script></script>
 </body>
 </html>
